@@ -1,0 +1,4 @@
+_first_dns_rule_index() {
+	printf '1\n'
+	return 0
+}

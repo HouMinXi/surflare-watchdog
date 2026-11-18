@@ -1,0 +1,13 @@
+_first_dns_rule_index() {
+	local n=0 rule
+	while IFS= read -r rule; do
+		n=$((n + 1))
+		if _dns_selects_rule "$rule"; then
+			printf '%s\n' "$n"
+			return 0
+		fi
+	done <<EOF
+$(_logical_rules "$1")
+EOF
+	printf '0\n'
+}

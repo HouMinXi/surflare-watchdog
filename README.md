@@ -888,8 +888,8 @@ it around its own listing and deletes. Its other enrolled writes run without it,
 serialized by the daemon being single-instance rather than by the lock. The
 manifest's `wrapped` flag records only the syntactic property -- the call is
 written as an `nft_apply_locked` argument -- so it reads five while the daemon has
-six lock-protected behaviours. Of the 112 enrolled sites, those five are wrapped
-and the other 107 break down as 38 table/chain/set writes, 31 rule writes, 17
+six lock-protected behaviours. Of the 115 enrolled sites, those five are wrapped
+and the other 110 break down as 38 table/chain/set writes, 34 rule writes, 17
 element updates, 18 `nft -f` batch loads and 3 wrapper calls. Read-only `list`
 calls are enrolled too and fall inside those buckets, so the totals count call
 sites, not writes. What the lock protects is the CLI-versus-daemon race, not every
@@ -992,7 +992,7 @@ which names a file that is gone fails the gate, and a missing formatter or a fai
 because a path may contain spaces. `--report` prints the current counts without
 judging them.
 
-The repository is not shfmt-formatted today: 124 files carry 14 005 changed
+The repository is not shfmt-formatted today: 122 files carry 13 900 changed
 lines between them. The gate therefore ratchets — it stops the tree getting worse
 and leaves a whole-tree reformat as its own change, since that rewrites every line
 of those files and every branch open at the time.

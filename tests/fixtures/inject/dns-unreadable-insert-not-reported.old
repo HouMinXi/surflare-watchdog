@@ -1,0 +1,2 @@
+		_dns_local_report "chain-unreadable-after-insert" \
+			"the chain could not be read after inserting the replacement; old copies were kept"

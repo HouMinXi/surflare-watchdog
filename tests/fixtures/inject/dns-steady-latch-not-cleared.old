@@ -1,0 +1,3 @@
+			_dns_local_note_clear
+			return 0
+		fi

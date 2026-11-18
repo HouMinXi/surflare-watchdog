@@ -1674,5 +1674,85 @@ rc=$?
 	ok 'off reports a service that would not stop' ||
 	bad "off hid a failed service stop [rc=$rc out=$out]"
 
+# The watchdog's local-destination accept can sit above these marks by design: it
+# only takes traffic addressed to this router, which never reaches an upstream
+# resolver.  Reading it as a competitor would report a healthy DNS exit as
+# preempted and invite a "fix" that puts the router's own queries back on the
+# proxied path.  The rule below carries a port on purpose: the exemption has to
+# hold for any local-destination rule, not only for the spelling shipped today.
+reset_state
+add_zoro
+add_dns
+{
+	printf 'fib daddr type local udp dport 53 accept comment "watchdog-dns-local-bypass" # handle 90\n'
+	cat "$FAKE_SF_OUT_STATE"
+} >"$FAKE_SF_OUT_STATE.new"
+mv "$FAKE_SF_OUT_STATE.new" "$FAKE_SF_OUT_STATE"
+out=$(run check)
+# Only the DNS verdict is asserted: this state carries no policy route and no
+# probe target, so the command's own exit status is about those, not about DNS.
+has "$out" 'dns=ok' &&
+	ok "a local-destination accept above the marks is not a competitor" ||
+	bad "the local-destination accept was read as a competitor [out=$(printf '%s' "$out" | tr '\n' ' ')]"
+
+# The same consumer path must still reject each explicit external competitor.
+for competitor in 'udp dport 53 accept' 'tcp dport @dns_ports accept'; do
+	reset_state
+	add_zoro
+	add_dns
+	{
+		printf '%s # handle 91\n' "$competitor"
+		cat "$FAKE_SF_OUT_STATE"
+	} >"$FAKE_SF_OUT_STATE.new"
+	mv "$FAKE_SF_OUT_STATE.new" "$FAKE_SF_OUT_STATE"
+	out=$(run check)
+	has "$out" 'dns=misplaced' &&
+		ok "a rule that does take DNS above the marks is still a competitor" ||
+		bad "the reader stopped seeing a real competitor [rule=$competitor out=$(printf '%s' "$out" | tr '\n' ' ')]"
+done
+
+# The shipped spelling names no port and no mark, so the reader would ignore it
+# even without its exemption; this arm pins that, so the exemption cannot be
+# "cleaned up" later on the strength of the ported arm alone.
+reset_state
+add_zoro
+add_dns
+{
+	printf 'fib daddr type local accept comment "watchdog-dns-local-bypass" # handle 93\n'
+	cat "$FAKE_SF_OUT_STATE"
+} >"$FAKE_SF_OUT_STATE.new"
+mv "$FAKE_SF_OUT_STATE.new" "$FAKE_SF_OUT_STATE"
+out=$(run check)
+has "$out" 'dns=ok' &&
+	ok "the shipped portless accept above the marks is not a competitor" ||
+	bad "the shipped accept was read as a competitor [out=$(printf '%s' "$out" | tr '\n' ' ')]"
+
+# The reader's literal and the writer's selector are two copies of one string.  If
+# they drift apart the reader stops recognising the rule it exists to exempt, and
+# nothing else in either file would notice.
+grep -q 'fib daddr type local accept' "$ROOT/surflare_watchdog.sh" &&
+	grep -q 'line ~ /fib daddr type local/' "$ROOT/router/zoro-exit" &&
+	ok "the reader and the writer name the same selector" ||
+	bad "the reader and the writer no longer name the same selector"
+
+# A competitor whose *comment* mentions the watchdog's exemption is still a
+# competitor: the reader has to strip the comment before it tests anything, or a
+# comment can hide a rule that really does take DNS.
+reset_state
+add_zoro
+add_dns
+{
+	printf 'udp dport 53 accept comment "see the fib daddr type local accept" # handle 92\n'
+	cat "$FAKE_SF_OUT_STATE"
+} >"$FAKE_SF_OUT_STATE.new"
+mv "$FAKE_SF_OUT_STATE.new" "$FAKE_SF_OUT_STATE"
+out=$(run check)
+has "$out" 'dns=misplaced' &&
+	ok "a comment mentioning the exemption does not hide a competitor" ||
+	bad "a comment hid a competitor [out=$(printf '%s' "$out" | tr '\n' ' ')]"
+reset_state
+add_zoro
+add_dns
+
 echo "pass=$pass fail=$fail"
-[ "$fail" -eq 0 ] && [ "$pass" -eq 120 ]
+[ "$fail" -eq 0 ] && [ "$pass" -eq 126 ]

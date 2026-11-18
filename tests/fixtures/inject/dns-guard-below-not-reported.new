@@ -1,0 +1,3 @@
+		elif false; then
+			_dns_local_report "guard-below" \
+				"the self-dial guard sits below the local-destination accept"

@@ -1,0 +1,4 @@
+	spec=$(printf '%s\n' "$rule" | sed -n 's/.*dport {\([^}]*\)}.*/\1/p')
+	if [ -z "$spec" ]; then
+		spec=$(printf '%s\n' "$rule" | sed -n 's/.*dport \([^ ]*\).*/\1/p')
+	fi

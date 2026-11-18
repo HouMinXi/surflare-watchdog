@@ -1,0 +1,2 @@
+			if ! err=$(nft insert rule inet surflare output position "$next_handle" \
+				fib daddr type local accept comment "$_DNS_LOCAL_TAG" 2>&1); then

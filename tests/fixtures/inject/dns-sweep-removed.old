@@ -1,0 +1,1 @@
+	rm -f /run/surflare_self_dial_guard.*.note /run/surflare_dns_local_bypass.*.note 2>/dev/null || true

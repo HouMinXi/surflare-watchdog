@@ -1,0 +1,2 @@
+	if [ "$dns_idx" -gt 0 ] && [ "$dns_idx" -lt "$first_idx" ]; then
+		_dns_local_report "behind-dns" \

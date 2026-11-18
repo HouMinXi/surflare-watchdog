@@ -1,0 +1,2 @@
+	if [ "$guard_idx" -gt 0 ]; then
+		# The rule after the guard can be rendered over several lines

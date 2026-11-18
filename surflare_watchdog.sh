@@ -1332,6 +1332,9 @@ _remove_dns_fallback() {
 _startup_cleanup_dns_fallback() {
 	local gw
 	gw=$(ip route show default | awk '/default/{print $3; exit}')
+	# The latch notes are this daemon's own litter and are swept whether or not a
+	# default route is known: leaving them behind only silences the next failure.
+	rm -f /run/surflare_self_dial_guard.*.note /run/surflare_dns_local_bypass.*.note 2>/dev/null || true
 	[ -z "$gw" ] && return 0
 	if _cleanup_dns_fallback_rules "$gw"; then
 		_dns_fallback_active=0
@@ -1341,7 +1344,6 @@ _startup_cleanup_dns_fallback() {
 	fi
 	rm -f "$DNS_CLEANUP_DEFER_FILE"
 	rm -f "$DNS_STUCK_FILE"
-	rm -f /run/surflare_self_dial_guard.*.note 2>/dev/null || true
 }
 
 # surflare drops all ICMP/ICMPv6 in output to prevent tunnel leaks.
@@ -1450,18 +1452,27 @@ _self_dial_report() {
 # before deleting; the extra read only happens when there is something to
 # delete.
 _self_dial_delete_tagged() {
-	local h="$1" now err
+	local h="$1" tag="${2:-$_SELF_DIAL_TAG}" quiet="${3:-}" now err
 	now=$(nft -a list chain inet surflare output 2>/dev/null) || return 0
-	printf '%s\n' "$now" | grep -F "comment \"$_SELF_DIAL_TAG\"" \
+	printf '%s\n' "$now" | grep -F "comment \"$tag\"" \
 		| grep -q "# handle $h\$" || return 0
 	if err=$(nft delete rule inet surflare output handle "$h" 2>&1); then
 		return 0
 	fi
+	# The caller that owns the rule names it in its own report; this one is the
+	# guard's, and a copy of ours announced as the guard's is a wrong lead.
+	[ -n "$quiet" ] && return 0
 	_self_dial_report "delete-failed-$h" \
 		"could not remove stale copy $h: ${err%%$'\n'*}"
 }
 
 _patch_surflare_self_dial_guard() {
+	# The same rebuilds that recreate the guard also recreate the chain's own
+	# DNS mark rules, so the local-destination bypass is re-applied here, ahead
+	# of every return: a call placed after them runs only when this function
+	# fails, which is how the first version of this fix came to do nothing in
+	# production while its test stayed green.
+	_ensure_dns_local_bypass
 	# -a is not decoration: handles only appear in the listing when it is
 	# passed, and every decision below keys on them.
 	local listing err tagged our_line our_handle head_handle stale first
@@ -1522,6 +1533,316 @@ _patch_surflare_self_dial_guard() {
 	first="${err%%$'\n'*}"
 	[ -z "$first" ] && first="(nft failed with no output)"
 	_self_dial_report "$first" "insert failed: $first"
+}
+
+# A query a local process sends to this router still carries dport 53, so the
+# chain's own mark rules catch it before dnsmasq sees it and hand it to the
+# tproxy inbound.  That inbound forwards a connection to its original
+# destination -- the router itself -- so the query is never answered.  Measured
+# on live with the marks in place: 127.0.0.1:53 and the LAN address answered
+# 0/5 probes while ::1, which no mark rule matched, answered 5/5, and every
+# getaddrinfo on the router paid the dead-server timeout before falling back.
+#
+# Accept local destinations ahead of the marks.  It stays behind the self-dial
+# guard, which must remain the chain's first rule, and it is keyed by its own
+# comment: the tag is ours alone and survives rendering, while matching on rule
+# text would also adopt a rule someone else wrote.
+_DNS_LOCAL_TAG="watchdog-dns-local-bypass"
+
+# True when a rule line selects DNS.  Recognised: a bare `dport 53`, a set such as
+# `dport { 53, 853 }`, a named port set (`dport @name`, which cannot be read off the
+# line and may hold 53, so it counts), and the portless catch-all that marks every
+# tcp/udp packet.  A substring test is not enough: `5353` contains `53`, and in a
+# set the port hides behind punctuation. The caller joins wrapped rules first.
+# A port range spanning 53 and a single-protocol, portless selector are not
+# recognised here; placement uses the guard rather than this diagnostic check.
+_dns_selects_rule() {
+	local rule spec
+	# Only the rule's own port spec is read.  nft renders a counter, the handle and
+	# the comment into the same line, and none of them is part of what the rule
+	# selects: a counter that happens to read 53, or a comment that mentions a
+	# port, must not make the rule look like a DNS rule -- nor hide one.
+	# Only the comment needs stripping: the port spec is parsed from the literal
+	# `dport` onward, so a handle's digits can never reach it.
+	rule=$(printf '%s\n' "$1" | sed -e 's/comment "[^"]*"//')
+	spec=$(printf '%s\n' "$rule" | sed -n 's/.*dport {\([^}]*\)}.*/\1/p')
+	if [ -z "$spec" ]; then
+		spec=$(printf '%s\n' "$rule" | sed -n 's/.*dport \([^ ]*\).*/\1/p')
+	fi
+	# A named port set cannot be read off the line, and an unknown set may hold 53:
+	# counting it as DNS keeps the accept above it rather than quietly leaving it
+	# below a rule that would take the query first.
+	case "$spec" in @*) return 0 ;; esac
+	if [ -z "$spec" ]; then
+		# No port selector at all: only the portless catch-all that hands the
+		# proxy's whole protocol set over counts as selecting DNS.
+		printf '%s\n' "$rule" | grep -Eq 'l4proto.*(tcp.*udp|udp.*tcp)'
+		return
+	fi
+	printf '%s\n' "$spec" | grep -Eq '(^|[^0-9])53([^0-9]|$)'
+}
+
+_ensure_dns_local_bypass() {
+	local listing ours first_idx dns_idx guard_idx next_handle err reason copy_idx copy_handle
+	local stale_handles="" replacement_handle candidate_idx
+	# No existence probe of its own: a missing chain fails this listing, and the
+	# chain is the proxy's -- it is absent between a teardown and the next start
+	# and comes back by itself, so that is not a fault to report.
+	listing=$(nft -a list chain inet surflare output 2>/dev/null) || return 0
+	# Placement never keys on how a DNS rule is spelled.  The accept goes directly
+	# under the self-dial guard -- that is, before whatever rule follows the guard
+	# -- and at the head only when the chain carries no guard.  Choosing an anchor
+	# by spelling is what made the first version miss a set form and land behind a
+	# catch-all.
+	ours=$(printf '%s\n' "$(_logical_rules "$listing")" |
+		grep -nF "comment \"$_DNS_LOCAL_TAG\"" | cut -d: -f1)
+	if [ -n "$ours" ]; then
+		first_idx=$(printf '%s\n' "$ours" | head -1)
+		# Steady state: one copy, no DNS rule above it, and the guard still above
+		# it.  _first_dns_rule_index answers 0 when the chain selects no DNS at all,
+		# which satisfies the ordering instead of failing it: reading that 0 as a
+		# line number made a chain with no DNS rules look drifted and rewrote two
+		# rules on every pass.
+		dns_idx=$(_first_dns_rule_index "$listing")
+		guard_idx=$(_rule_index_of_comment "$listing" "$_SELF_DIAL_TAG")
+		# The accept already sits as high as it may -- directly under the guard -- and
+		# a DNS rule above the guard still takes the query first.  Rewriting cannot
+		# move somebody else's rule, so the chain is reported and left alone instead of
+		# being deleted and re-appended on every pass.
+		if [ "$guard_idx" -gt 0 ] && [ "$first_idx" -eq "$((guard_idx + 1))" ] &&
+			[ "$dns_idx" -gt 0 ] && [ "$dns_idx" -lt "$guard_idx" ]; then
+			_dns_local_report "behind-dns-foreign" \
+				"a DNS rule sits above the self-dial guard; the accept cannot get ahead of it"
+			return 0
+		fi
+		# Position is not the whole story: a rule carrying our tag but selecting
+		# something else would be adopted forever and never repaired, which is why the
+		# guard checks its own rule's body the same way.
+		if [ "$(printf '%s\n' "$ours" | wc -l)" -eq 1 ] &&
+			_rule_at_index "$listing" "$first_idx" |
+			grep -Eq "^fib daddr type local accept comment \"$_DNS_LOCAL_TAG\"" &&
+			{ [ "$dns_idx" -eq 0 ] || [ "$dns_idx" -gt "$first_idx" ]; } &&
+			{ [ "$guard_idx" -eq 0 ] || [ "$guard_idx" -lt "$first_idx" ]; }; then
+			_dns_local_note_clear
+			return 0
+		fi
+		# Keep the old handles, but do not delete a working accept before its
+		# replacement has landed. A failed insert must leave the old chain intact.
+		for copy_idx in $ours; do
+			copy_handle=$(_rule_at_index "$listing" "$copy_idx" |
+				sed -n 's/.*# handle \([0-9]*\).*/\1/p')
+			[ -n "$copy_handle" ] && stale_handles="$stale_handles $copy_handle"
+		done
+	fi
+	# The accept matches every local destination, and 127.0.0.1:10800 is one of
+	# them, so it must sit *under* the self-dial guard rather than above it.  Three
+	# placements cover every chain: before the rule that follows the guard, appended
+	# when the guard is the last rule, and at the head only when there is no guard.
+	# The listing carries the table and chain headers, so the guard's line number
+	# says nothing on its own; whatever follows the guard is the rule to insert
+	# before, and a listing that ends at the guard has no such handle.
+	guard_idx=$(_rule_index_of_comment "$listing" "$_SELF_DIAL_TAG")
+	next_handle=""
+	if [ "$guard_idx" -gt 0 ]; then
+		# The rule after the guard can be rendered over several lines, and only the
+		# last of them carries the handle, so this scans forward instead of reading one
+		# line.  Reading a single line made a wrapped rule look like "the guard is
+		# last", which silently switched the placement to append -- below the DNS marks.
+		next_handle=$(_rule_at_index "$listing" "$((guard_idx + 1))" |
+			sed -n 's/.*# handle \([0-9]*\).*/\1/p')
+	fi
+	# A duplicate does not require another insert if the intended position already
+	# holds a usable copy. Keep it while retrying cleanup of the other handles.
+	candidate_idx=$((guard_idx + 1))
+	replacement_handle=""
+	if _rule_at_index "$listing" "$candidate_idx" |
+		grep -Eq "^fib daddr type local accept comment \"$_DNS_LOCAL_TAG\""; then
+		replacement_handle=$(_rule_at_index "$listing" "$candidate_idx" |
+			sed -n 's/.*# handle \([0-9]*\).*/\1/p')
+	fi
+	if [ -z "$replacement_handle" ]; then
+		# Exit status, not "printed nothing": nft can succeed and still write to stderr,
+		# and a silent stderr is not the same thing as a rule that landed.  A failure
+		# that says nothing still has to carry a reason, or the report reads "failed: "
+		# and the operator learns nothing -- that default is applied at each report.
+		if [ -n "$next_handle" ]; then
+			if ! err=$(nft insert rule inet surflare output position "$next_handle" \
+				fib daddr type local accept comment "$_DNS_LOCAL_TAG" 2>&1); then
+				reason=${err%%$'\n'*}
+				[ -n "$reason" ] || reason="(nft failed with no output)"
+				_dns_local_report "insert-failed-position" \
+					"inserting the local-destination accept under the guard failed: ${reason}"
+				return 0
+			fi
+		elif [ "$guard_idx" -gt 0 ]; then
+			# The guard is the chain's last rule, so appending is the only way to land
+			# under it.  Inserting at the head here put the accept above the very drop
+			# it has to sit under, and nothing converged.
+			if ! err=$(nft add rule inet surflare output \
+				fib daddr type local accept comment "$_DNS_LOCAL_TAG" 2>&1); then
+				reason=${err%%$'\n'*}
+				[ -n "$reason" ] || reason="(nft failed with no output)"
+				_dns_local_report "insert-failed-append" \
+					"appending the local-destination accept under the guard failed: ${reason}"
+				return 0
+			fi
+		elif ! err=$(nft insert rule inet surflare output \
+			fib daddr type local accept comment "$_DNS_LOCAL_TAG" 2>&1); then
+			reason=${err%%$'\n'*}
+			[ -n "$reason" ] || reason="(nft failed with no output)"
+			_dns_local_report "insert-failed-head" \
+				"inserting the local-destination accept at the head failed: ${reason}"
+			return 0
+		fi
+	fi
+	# Verify the replacement at its intended position, not the first tagged
+	# copy: an old copy can still be above the guard until cleanup completes.
+	if ! listing=$(nft -a list chain inet surflare output 2>/dev/null); then
+		_dns_local_report "chain-unreadable-after-insert" \
+			"the chain could not be read after inserting the replacement; old copies were kept"
+		return 0
+	fi
+	guard_idx=$(_rule_index_of_comment "$listing" "$_SELF_DIAL_TAG")
+	candidate_idx=$((guard_idx + 1))
+	if ! _rule_at_index "$listing" "$candidate_idx" |
+		grep -Eq "^fib daddr type local accept comment \"$_DNS_LOCAL_TAG\""; then
+		first_idx=$(_rule_index_of_comment "$listing" "$_DNS_LOCAL_TAG")
+		if [ "$first_idx" -eq 0 ]; then
+			_dns_local_report "vanished" \
+				"the local-destination accept was absent right after a successful insert"
+		elif [ "$guard_idx" -gt "$first_idx" ]; then
+			_dns_local_report "guard-below" \
+				"the self-dial guard sits below the local-destination accept"
+		else
+			_dns_local_report "behind-dns" \
+				"the local-destination accept sits behind a DNS rule and will not match"
+		fi
+		return 0
+	fi
+	replacement_handle=$(_rule_at_index "$listing" "$candidate_idx" |
+		sed -n 's/.*# handle \([0-9]*\).*/\1/p')
+	[ -n "$replacement_handle" ] || return 0
+	for copy_handle in $stale_handles; do
+		[ "$copy_handle" = "$replacement_handle" ] && continue
+		_self_dial_delete_tagged "$copy_handle" "$_DNS_LOCAL_TAG" quiet
+	done
+	if [ -n "$stale_handles" ]; then
+		if ! listing=$(nft -a list chain inet surflare output 2>/dev/null); then
+			_dns_local_report "chain-unreadable-after-delete" \
+				"the chain could not be read after removing a stale copy, so its state is unknown"
+			return 0
+		fi
+		ours=$(printf '%s\n' "$(_logical_rules "$listing")" |
+			grep -F "comment \"$_DNS_LOCAL_TAG\"" |
+			sed -n 's/.*# handle \([0-9]*\).*/\1/p')
+		if [ "$ours" != "$replacement_handle" ]; then
+			_dns_local_report "copy-stuck" \
+				"a stale copy of the local-destination accept could not be removed"
+			return 0
+		fi
+	fi
+	first_idx=$(_rule_index_of_comment "$listing" "$_DNS_LOCAL_TAG")
+	dns_idx=$(_first_dns_rule_index "$listing")
+	if [ "$dns_idx" -gt 0 ] && [ "$dns_idx" -lt "$first_idx" ]; then
+		_dns_local_report "behind-dns" \
+			"the local-destination accept sits behind a DNS rule and will not match"
+		return 0
+	fi
+	_dns_local_note_clear
+}
+
+# One logical rule per line, so a rule nft wrapped over several lines is still one
+# rule to every reader here.
+_logical_rules() {
+	# One invocation for the entire listing: per-line sed starts a process for
+	# every rule on each watchdog tick. A handle terminates a wrapped rule.
+	printf '%s\n' "$1" | awk '
+		{
+			sub(/^[[:space:]]+/, "")
+			sub(/[[:space:]]+$/, "")
+			if ($0 == "") next
+			if (buf == "" && ($0 ~ /^(table|chain) .*\{/ ||
+			    $0 ~ /^type .*;$/ || $0 == "}")) next
+			buf = (buf == "" ? $0 : buf " " $0)
+			if ($0 ~ /# handle [0-9]+$/) {
+				print buf
+				buf = ""
+			}
+		}'
+}
+# Index of the logical rule carrying a comment tag, 0 when there is none.
+_rule_index_of_comment() {
+	local n=0 rule
+	while IFS= read -r rule; do
+		n=$((n + 1))
+		if printf '%s\n' "$rule" | grep -qF "comment \"$2\""; then
+			printf '%s\n' "$n"
+			return 0
+		fi
+	done <<EOF
+$(_logical_rules "$1")
+EOF
+	printf '0\n'
+}
+
+# Index of the first logical rule that selects DNS, 0 when there is none.
+_first_dns_rule_index() {
+	local n=0 rule
+	while IFS= read -r rule; do
+		n=$((n + 1))
+		if _dns_selects_rule "$rule"; then
+			printf '%s\n' "$n"
+			return 0
+		fi
+	done <<EOF
+$(_logical_rules "$1")
+EOF
+	printf '0\n'
+}
+
+# The logical rule at an index, for shape checks.
+_rule_at_index() {
+	local n=0 rule
+	while IFS= read -r rule; do
+		n=$((n + 1))
+		if [ "$n" -eq "$2" ]; then
+			printf '%s\n' "$rule"
+			return 0
+		fi
+	done <<EOF
+$(_logical_rules "$1")
+EOF
+}
+
+# The bypass keeps its own latch: the self-dial guard clears its note on every
+# healthy pass, which would re-log a persistent DNS failure on every tick.
+_DNS_LOCAL_NOTE="${_DNS_LOCAL_NOTE:-/run/surflare_dns_local_bypass.$$.note}"
+
+_dns_local_report() {
+	# Same latch discipline as the self-dial note: a condition is said once per
+	# cause, and the note is read only when it is a regular file, so a symlink or
+	# a FIFO dropped in /run cannot steer this.
+	local said=""
+	if [ -f "$_DNS_LOCAL_NOTE" ] && [ ! -L "$_DNS_LOCAL_NOTE" ]; then
+		said=$(cat "$_DNS_LOCAL_NOTE" 2>/dev/null || true)
+	fi
+	[ "$1" = "$said" ] && return 0
+	log "WARN: DNS local bypass: $2"
+	if ! (
+		umask 077
+		printf '%s' "$1" >"${_DNS_LOCAL_NOTE}.tmp"
+	) 2>/dev/null; then
+		rm -f "${_DNS_LOCAL_NOTE}.tmp" 2>/dev/null || true
+		return 0
+	fi
+	mv -f "${_DNS_LOCAL_NOTE}.tmp" "$_DNS_LOCAL_NOTE" 2>/dev/null ||
+		rm -f "${_DNS_LOCAL_NOTE}.tmp" 2>/dev/null || true
+}
+
+# A verified-healthy pass clears the latch, so a later, different failure is
+# reported again; nothing else in the daemon would clear it.
+_dns_local_note_clear() {
+	rm -f "$_DNS_LOCAL_NOTE" 2>/dev/null || true
 }
 
 _setup_kernel_moat() {

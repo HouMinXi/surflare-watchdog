@@ -782,5 +782,26 @@
     "command": "nft add element inet killswitch bypass_src6 { $(command) }",
     "wrapped": false,
     "reason": "Trace cleanup or IPv6 bypass-set refill; no replacement of ensure-owned chains at these exact sites."
+  },
+  {
+    "id": "0a54d0b1154307457cb6515c1a5666193dd96c4d6a41341f4f6c65697fce286b:1",
+    "owner": "_ensure_dns_local_bypass",
+    "command": "nft insert rule inet surflare output position ${next_handle} fib daddr type local accept comment ${_DNS_LOCAL_TAG}",
+    "wrapped": false,
+    "reason": "Inserts the local-destination accept under the guard (or at the head when no guard rule is present); it adds one rule and replaces no table."
+  },
+  {
+    "id": "ae8542766038a805512283aa92fbf4cff640bfb73c5bec375e5eec4842545ccd:1",
+    "owner": "_ensure_dns_local_bypass",
+    "command": "nft insert rule inet surflare output fib daddr type local accept comment ${_DNS_LOCAL_TAG}",
+    "wrapped": false,
+    "reason": "Inserts the local-destination accept at the head only when no guard is present; it adds one rule and replaces no table."
+  },
+  {
+    "id": "6a4e95bc1de15d9ddba1338898b4742f45fddab317ef2a4e89b1d71d0777752b:1",
+    "owner": "_ensure_dns_local_bypass",
+    "command": "nft add rule inet surflare output fib daddr type local accept comment ${_DNS_LOCAL_TAG}",
+    "wrapped": false,
+    "reason": "Appends the local-destination accept when the self-dial guard is the chain's last rule; one rule added, no table replaced."
   }
 ]

@@ -1,0 +1,3 @@
+	_ensure_dns_local_bypass
+	_self_dial_report "$first" "insert failed: $first"
+}

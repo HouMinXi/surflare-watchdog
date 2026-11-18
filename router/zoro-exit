@@ -107,11 +107,22 @@ dns_preempt_lines() {
 	# chain marks every tcp/udp packet and accepts it.  A rule that marks one
 	# other port cannot take DNS traffic, so it is neither a competitor nor an
 	# anchor.
+	# A rule keyed to a local destination is not a competitor: it can only take
+	# traffic addressed to this router, which never reaches an upstream resolver.
+	# The watchdog installs one to keep its own queries off the tproxy inbound, and
+	# appending in front of it would put those queries back on the proxied path.
+	# Today's spelling names no port and no mark, so it would not be printed even
+	# without this line; the line is what keeps that true if the rule ever gains a
+	# port or a mark, which is why it is written against the selector and not the
+	# watchdog's tag.
 	awk -v c="comment \"$COMMENT\"" '
+		{ line = $0; sub(/comment "[^"]*"/, "", line) }
 		index($0, c) { next }
-		/ip6? daddr |oifname |oif "/ { next }
-		/dport 53([^0-9]|$)|dport \{ 53[,}]/ { print; next }
-		/meta mark set/ && !/dport/ { print; next }
+		line ~ /fib daddr type local/ { next }
+		line ~ /ip6? daddr |oifname |oif "/ { next }
+		line ~ /dport 53([^0-9]|$)|dport \{[^}]*([^0-9]|^)53([^0-9]|$)/ { print; next }
+		line ~ /dport @/ { print; next }
+		line ~ /meta mark set/ && line !~ /dport/ { print; next }
 	'
 }
 

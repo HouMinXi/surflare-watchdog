@@ -1,1 +1,2 @@
 	if ! listing=$(nft -a list chain inet surflare output 2>/dev/null); then
+		err=$(nft -a list chain inet surflare output 2>&1 >/dev/null | head -1)

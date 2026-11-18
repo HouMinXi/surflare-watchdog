@@ -1,0 +1,5 @@
+			buf = (buf == "" ? $0 : buf " " $0)
+			if ($0 ~ /# handle [0-9]+$/) {
+				print buf
+				buf = ""
+			}

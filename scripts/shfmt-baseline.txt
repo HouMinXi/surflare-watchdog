@@ -106,8 +106,6 @@
 34	tests/test_tls_delay.sh
 184	tests/test_tombstone_restore.sh
 132	tests/test_tproxy_loop_guard.sh
-98	tests/test_tproxy_self_dial_guard.sh
-7	tests/test_tproxy_self_dial_injections.sh
 106	tests/test_transit_measure.sh
 79	tests/test_tui_picker_loop.sh
 64	tests/test_tui_screen_nav.sh
