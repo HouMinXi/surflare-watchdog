@@ -151,16 +151,20 @@ jobs:
           # caught there if the link is ever reverted to the alternatives form.
           sudo ln -sfn mawk /usr/bin/awk
 
-          # The suite calls several tools by absolute path, and Ubuntu installs these
-          # three under /usr/sbin while a workstation has them in both places. Without
-          # the links the failures are a bare "No such file or directory" from inside a
-          # captured command, which shows up as an assertion with no message.
+          # The suite calls several tools by absolute path, and a missing one surfaces as
+          # a bare "No such file or directory" from inside a captured command, which
+          # reads as an assertion with no message. Link only what is actually missing: on
+          # this image /usr/bin/ip and /usr/bin/ss already work, and /usr/sbin/ip points
+          # back at /usr/bin/ip, so linking unconditionally creates a loop that breaks a
+          # tool the image had.
           for _t in nft ip ss; do
-            if [ -x "/usr/sbin/$_t" ]; then
+            if [ ! -x "/usr/bin/$_t" ] && [ -x "/usr/sbin/$_t" ]; then
               sudo ln -sfn "../sbin/$_t" "/usr/bin/$_t"
             fi
           done
-          command -v nft ip ss
+          for _t in nft ip ss; do
+            test -x "/usr/bin/$_t" || { echo "/usr/bin/$_t is not runnable" >&2; exit 1; }
+          done
 
           # The shipped killswitch template matches `meta skuid chrony udp dport 123` and
           # the watchdog rewrites that name to the live NTP user, keeping `chrony` when
