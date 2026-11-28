@@ -140,7 +140,23 @@ jobs:
 
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends \
-            nftables conntrack bubblewrap ethtool
+            nftables conntrack bubblewrap ethtool mawk
+
+          # Ubuntu points /usr/bin/awk at /etc/alternatives/awk, and the tests that run
+          # the shipped scripts inside a namespace with an empty /etc (bwrap --tmpfs
+          # /etc, which is how one of them emulates the router) then find that link
+          # dangling, so every `awk` call inside them fails. A relative link to the
+          # binary, which is what a workstation has, keeps working. The capability step
+          # below runs awk inside an empty /etc, the same way the test does, so this is
+          # caught there if the link is ever reverted to the alternatives form.
+          sudo ln -sfn mawk /usr/bin/awk
+
+          # The shipped killswitch template matches `meta skuid chrony udp dport 123` and
+          # the watchdog rewrites that name to the live NTP user, keeping `chrony` when
+          # the account exists and falling back to root when it does not. The legacy
+          # ruleset one test replays uses the unsubstituted text, so nft needs the name
+          # to resolve; on any machine with chrony installed it does.
+          getent passwd chrony >/dev/null || sudo useradd --system --no-create-home --shell /usr/sbin/nologin chrony
 
           # Ubuntu's busybox build omits `flock`, and on the router `/usr/bin/flock` is a
           # busybox applet symlink: `/bin/busybox` is BusyBox 1.36.1 there and
@@ -185,6 +201,10 @@ jobs:
           unshare -Ur --propagation private true
           bwrap --unshare-net --dev-bind / / -- /bin/true
           unshare -Urn sh -c 'ip link set lo up && ip -o link show lo | grep -q "state UNKNOWN\|state UP\|<LOOPBACK,UP"'
+          # The suite's own bwrap tests run awk with /etc masked; if the awk link is
+          # reverted to the alternatives form this fails here instead of forty
+          # assertions deep inside a test.
+          bwrap --dev-bind / / --tmpfs /etc /usr/bin/awk 'BEGIN{print "awk inside an empty /etc: " 1+1}'
 
       # 45 minutes of step budget inside a 90-minute job: the runner bounds each test
       # at 360 s, so a few hanging tests can consume the step, and a job killed at its
