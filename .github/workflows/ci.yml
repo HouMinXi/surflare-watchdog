@@ -151,6 +151,17 @@ jobs:
           # caught there if the link is ever reverted to the alternatives form.
           sudo ln -sfn mawk /usr/bin/awk
 
+          # The suite calls several tools by absolute path, and Ubuntu installs these
+          # three under /usr/sbin while a workstation has them in both places. Without
+          # the links the failures are a bare "No such file or directory" from inside a
+          # captured command, which shows up as an assertion with no message.
+          for _t in nft ip ss; do
+            if [ -x "/usr/sbin/$_t" ]; then
+              sudo ln -sfn "../sbin/$_t" "/usr/bin/$_t"
+            fi
+          done
+          command -v nft ip ss
+
           # The shipped killswitch template matches `meta skuid chrony udp dport 123` and
           # the watchdog rewrites that name to the live NTP user, keeping `chrony` when
           # the account exists and falling back to root when it does not. The legacy
