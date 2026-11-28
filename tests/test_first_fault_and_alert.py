@@ -1937,11 +1937,12 @@ cp "{ret_fw4}/ff/episode.state" "{ret_fw4}/t3.state"
         self.assertIn("seq=2", ep_t3, "RETIRED_FW4_EPISODE2_SUPPRESSED")
         self.assertIn("fw4_active=1", ep_t3)
 
-        self.assertTrue(Path("/usr/bin/busybox").is_file(), "busybox binary required for BusyBox flock check")
+        bb = Path(os.environ.get("BUSYBOX", "/usr/bin/busybox"))
+        self.assertTrue(bb.is_file(), f"busybox binary required for BusyBox flock check: {bb}")
         bb_bin = self.tmp / "bb_flock_bin"
         bb_bin.mkdir()
         bb_flock = bb_bin / "flock"
-        bb_flock.write_text('#!/bin/sh\nexec /usr/bin/busybox flock "$@"\n', encoding="utf-8")
+        bb_flock.write_text(f'#!/bin/sh\nexec "{bb}" flock "$@"\n', encoding="utf-8")
         bb_flock.chmod(0o755)
         bb_path = f"{bb_bin}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
         bb_ff = self.tmp / "bb_ff"

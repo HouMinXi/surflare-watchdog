@@ -52,6 +52,9 @@ env:
   SHELLCHECK: /usr/local/bin/shellcheck
   SHELLCHECK_VERSION: v0.11.0
   SHELLCHECK_SHA256: 8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198
+  BUSYBOX_VERSION: 1.37.0-r30
+  BUSYBOX_APK_SHA256: bb30365b954f531938a33de18173342185844828863121d7e821115d2f7f29c9
+  BUSYBOX_SHA256: 82bbbabec12a985ae58810cfe975c3399264dc888aa592d8e460732bdd30a8dd
 
 jobs:
   gates:
@@ -137,7 +140,51 @@ jobs:
 
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends \
-            nftables conntrack bubblewrap busybox-static ethtool
+            nftables conntrack bubblewrap ethtool
+
+          # Ubuntu's busybox build omits `flock`, and on the router `/usr/bin/flock` is a
+          # busybox applet symlink: `/bin/busybox` is BusyBox 1.36.1 there and
+          # `busybox flock --help` works, which is the binary behind the watchdog's
+          # `flock -n 9`. The Suite is installed from Alpine, whose applet set is closer
+          # to the router's, in two places: ahead on PATH for the tests that call
+          # `busybox` by name (`ash`, `awk`, `flock`, `kill`), and at /usr/bin/busybox
+          # because several tests invoke that absolute path. busybox-static is not
+          # installed from apt, so that path is not managed by any package here.
+          curl -fsSL --proto '=https' --tlsv1.2 --max-time 60 --retry 3 -o /tmp/busybox.apk \
+            "https://dl-cdn.alpinelinux.org/alpine/v3.23/main/x86_64/busybox-static-${BUSYBOX_VERSION}.apk"
+          echo "${BUSYBOX_APK_SHA256}  /tmp/busybox.apk" | sha256sum -c -
+          tar --warning=no-unknown-keyword -xzf /tmp/busybox.apk -C /tmp bin/busybox.static
+          echo "${BUSYBOX_SHA256}  /tmp/bin/busybox.static" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin"
+          install -m 0755 /tmp/bin/busybox.static "$RUNNER_TEMP/bin/busybox"
+          sudo install -m 0755 /tmp/bin/busybox.static /usr/bin/busybox
+          "$RUNNER_TEMP/bin/busybox" --list | grep -x flock > /dev/null
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          echo "BUSYBOX=$RUNNER_TEMP/bin/busybox" >> "$GITHUB_ENV"
+
+      # The netns tests run `unshare -Urn` and `bwrap --unshare-net` as the unprivileged
+      # user on purpose, and Ubuntu 24.04 restricts unprivileged user namespaces through
+      # AppArmor. Without this they fail on "write /proc/self/uid_map: Operation not
+      # permitted", a mount-propagation change, bwrap's loopback setup, or a `lo` that
+      # never comes up, all of which read like product bugs in the log. The commands at
+      # the end exercise each of those, so a sysctl that did not take effect fails here
+      # instead of inside the suite. Disabling the restriction is acceptable only
+      # because this is a short-lived hosted runner with no secrets and a read-only
+      # token; it would not be acceptable on a self-hosted runner, and that is why this
+      # workflow must never move to one. `max_user_namespaces` is only raised when it is
+      # zero, because writing a number would otherwise lower a larger default.
+      - name: allow unprivileged user namespaces
+        run: |
+          set -euo pipefail
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          if [ "$(cat /proc/sys/user/max_user_namespaces)" = 0 ]; then
+            sudo sysctl -w user.max_user_namespaces=62944
+          fi
+          cat /proc/sys/user/max_user_namespaces
+          unshare -Ur true
+          unshare -Ur --propagation private true
+          bwrap --unshare-net --dev-bind / / -- /bin/true
+          unshare -Urn sh -c 'ip link set lo up && ip -o link show lo | grep -q "state UNKNOWN\|state UP\|<LOOPBACK,UP"'
 
       # 45 minutes of step budget inside a 90-minute job: the runner bounds each test
       # at 360 s, so a few hanging tests can consume the step, and a job killed at its
@@ -181,5 +228,17 @@ jobs:
           esac
           if [ "$skipped" -ge "$total" ]; then
             echo "every test was skipped, so this run proves nothing" >&2
+            exit 1
+          fi
+          # A floor as well as a ceiling: the runner is supposed to be able to run the
+          # suite, and a run where a ninth of it skips is not that. The bound is the
+          # span between the two measured runs of this workflow: 84 tests ran while six
+          # failed for missing capabilities, and a machine that can run the suite
+          # reaches 96. On failure the skip lines are repeated so the reason is visible
+          # without reading the whole log.
+          ran=$((total - skipped))
+          if [ "$ran" -lt 90 ]; then
+            echo "only $ran of $total tests ran; the runner is missing capabilities this suite needs" >&2
+            sed -n 's/^\([A-Za-z0-9_.-]*\.sh\) *SKIP$/\1/p' "$log" | sed 's/^/  skipped: /' >&2
             exit 1
           fi
