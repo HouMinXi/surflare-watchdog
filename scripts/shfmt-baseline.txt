@@ -1,5 +1,8 @@
 # Shell files that predate the formatting gate: path and the number of lines
 # shfmt would rewrite in each. See scripts/check-shfmt.sh.
+#
+# Every number below depends on the shfmt version the gate runs, so that version is
+# pinned in .github/workflows/ci.yml (SHFMT_VERSION) and the CI job asserts it.
 62	diag-proxy-broken.sh
 480	install.sh
 2	laptop/services/openrc/surflare-early-detector
