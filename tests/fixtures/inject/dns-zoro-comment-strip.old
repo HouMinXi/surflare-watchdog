@@ -1,1 +1,1 @@
-		{ line = $0; sub(/comment "[^"]*"/, "", line) }
+			gsub(/comment "[^"]*"/, "", line)

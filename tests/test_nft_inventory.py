@@ -253,7 +253,7 @@ class InventoryTest(unittest.TestCase):
                  'SHFMT': os.environ.get('SHFMT', 'shfmt'),
                  'PYTHONDONTWRITEBYTECODE': '1'}, check=False)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn('OK: 115 exact nft write sites', result.stdout)
+        self.assertIn('OK: 113 exact nft write sites', result.stdout)
         self.assertIn('OK: 22 exact nft write sites', result.stdout)
 
     def test_single_source_mode_selects_its_own_manifest(self):
@@ -265,7 +265,7 @@ class InventoryTest(unittest.TestCase):
                                 capture_output=True, text=True, env=env,
                                 check=False)
         self.assertEqual(daemon.returncode, 0, daemon.stdout + daemon.stderr)
-        self.assertIn('OK: 115 exact', daemon.stdout)
+        self.assertIn('OK: 113 exact', daemon.stdout)
         cli = subprocess.run([script, 'router/zoro-exit'], cwd=ROOT,
                              capture_output=True, text=True, env=env,
                              check=False)
@@ -297,9 +297,9 @@ class InventoryTest(unittest.TestCase):
             (ROOT / 'scripts' / 'nft-write-sites.json').read_text())
         wrapped = [x for x in manifest if x['wrapped']]
         plain = [x for x in manifest if not x['wrapped']]
-        self.assertEqual(len(manifest), 115)
-        self.assertEqual(len(wrapped), 5)
-        self.assertEqual(len(plain), 110)
+        self.assertEqual(len(manifest), 113)
+        self.assertEqual(len(wrapped), 7)
+        self.assertEqual(len(plain), 106)
         kinds = {'table/chain/set': 0, 'rule': 0, 'element': 0, 'other': 0}
         for site in plain:
             command = site['command']
@@ -313,23 +313,23 @@ class InventoryTest(unittest.TestCase):
                 kinds['other'] += 1
         self.assertEqual(kinds['table/chain/set'], 38)
         self.assertEqual(kinds['rule'], 34)
-        self.assertEqual(kinds['element'], 17)
-        self.assertEqual(kinds['other'], 21)
+        self.assertEqual(kinds['element'], 15)
+        self.assertEqual(kinds['other'], 19)
         batches = [x for x in plain if re.search(r'(^|\s)-f(\s|$)', ' ' + x['command'])]
         wrappers = [x for x in plain if x in plain and x['command'].startswith(('nft ${@}', 'timeout'))]
-        self.assertEqual(len(batches), 18)
+        self.assertEqual(len(batches), 16)
         self.assertEqual(len(wrappers), 3)
         readme = ' '.join((ROOT / 'README.md').read_text().replace('`', '').split())
         # Anchored, because a bare substring lets a leading digit rewrite a
         # pinned count ("138 table/chain/set writes" contains "38 ...").
         for phrase in ('38 table/chain/set writes', '34 rule writes',
-                       '17 element updates', '18 nft -f batch loads',
+                       '15 element updates', '16 nft -f batch loads',
                        '3 wrapper calls'):
             self.assertRegex(readme, r'(?<![0-9])' + re.escape(phrase))
         # The wrapped/plain half of the same sentence is pinned too.
-        self.assertRegex(readme, r'(?<![0-9])115 enrolled sites')
-        self.assertRegex(readme, r'(?<![0-9])five\s+are\s+wrapped')
-        self.assertRegex(readme, r'(?<![0-9])110 break down')
+        self.assertRegex(readme, r'(?<![0-9])113 enrolled sites')
+        self.assertRegex(readme, r'(?<![0-9])seven\s+are\s+wrapped')
+        self.assertRegex(readme, r'(?<![0-9])106 break down')
         # Claims added for the defensive paths must be pinned too.
         self.assertIn('Five kinds of daemon write', readme)
         self.assertIn('_DNS_CLEANUP_MAX_DEFERRALS (default 3)', readme)

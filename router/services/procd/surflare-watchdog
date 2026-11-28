@@ -17,6 +17,75 @@ STOPPED_MARKER=/run/surflare_watchdog.stopped
 # Set by restart() for the duration of a restart, so stop_service can tell
 # "take it down" from "bounce it".
 RESTARTING_FLAG=${RESTARTING_FLAG:-/run/surflare_restarting}
+_self_path=""
+for _fd in /proc/$$/fd/*; do
+	[ -e "$_fd" ] || continue
+	_t=$(readlink "$_fd" 2>/dev/null) || continue
+	case "$_t" in
+	*/etc/init.d/surflare-watchdog)
+		_self_path="$_t"
+		break
+		;;
+	esac
+done
+if [ -z "$_self_path" ]; then
+	_self_path=$(readlink -f "${initscript:-$0}" 2>/dev/null || true)
+fi
+case "$_self_path" in
+*/etc/init.d/surflare-watchdog)
+	_cand_root="${_self_path%/etc/init.d/surflare-watchdog}"
+	[ -s "${_cand_root}/.bundle-release" ] && SCRIPT="${_cand_root}/usr/local/sbin/surflare_watchdog.sh"
+	;;
+esac
+
+_session_mode() {
+	local _mc="${SURFLARE_MODE_CONF:-/etc/surflare/mode.conf}"
+	[ -e "$_mc" ] || [ -L "$_mc" ] || {
+		printf 'surflare'
+		return 0
+	}
+	[ -f "$_mc" ] && [ -r "$_mc" ] || {
+		printf 'unknown'
+		return 0
+	}
+	awk '
+		function unwrap_val(v,    q1, q2) {
+			sub(/^[[:space:]]+/, "", v)
+			sub(/[[:space:]]+$/, "", v)
+			if (length(v) >= 2) {
+				q1 = substr(v, 1, 1)
+				q2 = substr(v, length(v), 1)
+				if ((q1 == "\"" || q1 == "\047") && q1 == q2) {
+					v = substr(v, 2, length(v) - 2)
+					sub(/^[[:space:]]+/, "", v)
+					sub(/[[:space:]]+$/, "", v)
+				}
+			}
+			return v
+		}
+		BEGIN { sess = "surflare"; bad = 0 }
+		{
+			line = $0
+			sub(/\r$/, "", line)
+			sub(/[[:space:]]*#.*$/, "", line)
+			sub(/^[[:space:]]+/, "", line)
+			sub(/[[:space:]]+$/, "", line)
+			if (line == "") next
+			if (line ~ /^MODE=/) {
+				val = unwrap_val(substr(line, 6))
+				if (val !~ /^(rule|global)$/) { bad = 1; exit }
+				next
+			}
+			if (line ~ /^SESSION_MODE=/) {
+				val = unwrap_val(substr(line, 14))
+				if (val == "surflare" || val == "retired") { sess = val; next }
+				bad = 1; exit
+			}
+			bad = 1; exit
+		}
+		END { print (bad ? "unknown" : sess) }
+	' "$_mc" 2>/dev/null || printf 'unknown'
+}
 
 start_service() {
     # A start undoes a previous deliberate stop.
@@ -73,74 +142,64 @@ stop() {
 }
 
 stop_service() {
-    # Reset per call: an ash init process can run more than one stop, and a
-    # stale flag would report a failure that did not happen.
-    _td_failed=0
-    if [ -f "$RESTARTING_FLAG" ]; then
-        # Restart: signal watchdog to do modular teardown (keep killswitch).
-        # Marker must exist BEFORE procd sends SIGTERM so cleanup() sees it.
-        touch "$RESTART_MARKER"
-    fi
-    # Do NOT manually kill the watchdog process here.  procd owns the
-    # process lifecycle: it sends SIGTERM (triggering the watchdog's
-    # cleanup() trap) and waits up to term_timeout (15s) before SIGKILL.
-    # Manual kill races with procd: procd sees the process vanish before
-    # its own SIGTERM and treats it as a crash -> respawn.
-    #
-    # Explicit stop: disconnect surflare + full teardown.
-    # These run BEFORE procd kills the watchdog, so VPN and nftables are
-    # cleaned up while the watchdog is still alive (it will exit via
-    # procd's SIGTERM shortly after).
-    if [ ! -f "$RESTARTING_FLAG" ]; then
-        # Record the stop before tearing anything down: if the teardown below
-        # hangs or the box dies, the cron must still know this was deliberate.
-        # A restart deliberately does not reach here.
-        touch "$STOPPED_MARKER"
-        # Stop VPN tunnel and proxy.  Disconnect first (may involve
-        # network, needs timeout) so surflare can clean up server-side
-        # state.  Tear down nftables immediately after disconnect --
-        # the killswitch only needs to stay active during the disconnect
-        # API call, which has now completed.
-        timeout 8 surflare disconnect >/dev/null 2>&1 || true
-        _full_teardown || _td_failed=1
-        killall surflare-proxy 2>/dev/null || true
-        killall sexpect 2>/dev/null || true
-        killall -9 surflare 2>/dev/null || true
-        killall surflare_route_updater.sh 2>/dev/null || true
-        # Kill orphan watchdog processes (PPid=1) accumulated from prior
-        # restart cycles.  Exclude the PIDFILE PID: that is the procd-managed
-        # watchdog, which procd will SIGTERM itself after stop_service returns.
-        # Killing it here would race with procd and cause spurious respawn.
-        local _main_pid _opid _op_ppid
-        _main_pid=$(cat /run/surflare_watchdog.pid 2>/dev/null)
-        for _opid in $(pgrep -f surflare_watchdog.sh 2>/dev/null); do
-            [ "$_opid" = "$$" ] && continue
-            [ "$_opid" = "$_main_pid" ] && continue
-            _op_ppid=$(cat /proc/"$_opid"/status 2>/dev/null | awk "/^PPid/{print \$2}")
-            if [ "$_op_ppid" = "1" ]; then
-                logger -t surflare-watchdog "Stop: killing orphan watchdog (PID $_opid)"
-                kill -TERM "$_opid" 2>/dev/null
-            fi
-        done
-        sleep 1
-        for _opid in $(pgrep -f surflare_watchdog.sh 2>/dev/null); do
-            [ "$_opid" = "$$" ] && continue
-            [ "$_opid" = "$_main_pid" ] && continue
-            _op_ppid=$(cat /proc/"$_opid"/status 2>/dev/null | awk "/^PPid/{print \$2}")
-            [ "$_op_ppid" = "1" ] && kill -9 "$_opid" 2>/dev/null
-        done
-        rm -f "$RESTART_MARKER"
-    fi
-    rm -f /run/surflare_watchdog.pid
-    if [ -f "$RESTARTING_FLAG" ]; then
-        logger -t surflare-watchdog "Service stopped for restart (killswitch preserved)"
-    else
-        if [ "${_td_failed:-0}" -eq 1 ]; then
-            logger -t surflare-watchdog "Service stopped: TEARDOWN FAILED -- nftables state may remain"
-        else
-            logger -t surflare-watchdog "Service stopped: all nft tables removed"
-        fi
-    fi
+	# Reset per call: an ash init process can run more than one stop.
+	_td_failed=0
+	local _sm
+	_sm=$(_session_mode 2>/dev/null || printf 'surflare')
+	if [ -f "$RESTARTING_FLAG" ]; then
+		# Marker must exist BEFORE procd sends SIGTERM so cleanup() sees it.
+		touch "$RESTART_MARKER"
+	fi
+	if [ ! -f "$RESTARTING_FLAG" ]; then
+		touch "$STOPPED_MARKER"
+		if [ "$_sm" = "retired" ] || [ "$_sm" = "unknown" ]; then
+			killall surflare-proxy 2>/dev/null || true
+			killall sexpect 2>/dev/null || true
+			killall -9 surflare 2>/dev/null || true
+			killall surflare_route_updater.sh 2>/dev/null || true
+		else
+			timeout 8 surflare disconnect >/dev/null 2>&1 || true
+			_full_teardown || _td_failed=1
+			killall surflare-proxy 2>/dev/null || true
+			killall sexpect 2>/dev/null || true
+			killall -9 surflare 2>/dev/null || true
+			killall surflare_route_updater.sh 2>/dev/null || true
+		fi
+		# Kill orphan watchdog processes (PPid=1); exclude PIDFILE PID (owned by procd).
+		local _main_pid _opid _op_ppid
+		_main_pid=$(cat /run/surflare_watchdog.pid 2>/dev/null)
+		for _opid in $(pgrep -f surflare_watchdog.sh 2>/dev/null); do
+			[ "$_opid" = "$$" ] && continue
+			[ "$_opid" = "$_main_pid" ] && continue
+			_op_ppid=$(cat /proc/"$_opid"/status 2>/dev/null | awk "/^PPid/{print \$2}")
+			if [ "$_op_ppid" = "1" ]; then
+				logger -t surflare-watchdog "Stop: killing orphan watchdog (PID $_opid)"
+				kill -TERM "$_opid" 2>/dev/null
+			fi
+		done
+		sleep 1
+		for _opid in $(pgrep -f surflare_watchdog.sh 2>/dev/null); do
+			[ "$_opid" = "$$" ] && continue
+			[ "$_opid" = "$_main_pid" ] && continue
+			_op_ppid=$(cat /proc/"$_opid"/status 2>/dev/null | awk "/^PPid/{print \$2}")
+			[ "$_op_ppid" = "1" ] && kill -9 "$_opid" 2>/dev/null
+		done
+		rm -f "$RESTART_MARKER"
+	fi
+	rm -f /run/surflare_watchdog.pid
+	if [ -f "$RESTARTING_FLAG" ]; then
+		logger -t surflare-watchdog "Service stopped for restart (killswitch preserved)"
+	elif [ "$_sm" = "retired" ]; then
+		logger -t surflare-watchdog "Service stopped (SESSION_MODE=retired: household tables preserved)"
+	elif [ "$_sm" = "unknown" ]; then
+		logger -t surflare-watchdog "Service stopped (SESSION_MODE=unknown: household tables preserved)"
+	else
+		if [ "${_td_failed:-0}" -eq 1 ]; then
+			logger -t surflare-watchdog "Service stopped: TEARDOWN FAILED -- nftables state may remain"
+		else
+			logger -t surflare-watchdog "Service stopped: all nft tables removed"
+		fi
+	fi
 }
 
 # The daemon owns the table list, the state files and the rule drain; this is
@@ -158,9 +217,15 @@ _full_teardown() {
 
 extra_command "deadman" "Remove orphan killswitch if watchdog is dead"
 deadman() {
+	local _sm
+	_sm=$(_session_mode 2>/dev/null || printf 'surflare')
+	if [ "$_sm" = "retired" ] || [ "$_sm" = "unknown" ]; then
+		logger -t surflare-deadman "SESSION_MODE=${_sm}: household nftables preserved"
+		return 0
+	fi
     local pid
     pid=$(cat /run/surflare_watchdog.pid 2>/dev/null)
-    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && { [ ! -r "/proc/${pid}/status" ] || ! grep -q '^State:[[:space:]]*Z' "/proc/${pid}/status" 2>/dev/null; }; then
         return 0
     fi
     # Ask the singleton lock, not the command line.  Matching argv counts any

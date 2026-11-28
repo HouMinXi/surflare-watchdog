@@ -70,6 +70,27 @@
     "reason": "Inserts a loopback port-10800 guard; not a table replacement."
   },
   {
+    "id": "0a54d0b1154307457cb6515c1a5666193dd96c4d6a41341f4f6c65697fce286b:1",
+    "owner": "_ensure_dns_local_bypass",
+    "command": "nft insert rule inet surflare output position ${next_handle} fib daddr type local accept comment ${_DNS_LOCAL_TAG}",
+    "wrapped": false,
+    "reason": "Inserts the local-destination accept under the guard (or at the head when no guard rule is present); it adds one rule and replaces no table."
+  },
+  {
+    "id": "6a4e95bc1de15d9ddba1338898b4742f45fddab317ef2a4e89b1d71d0777752b:1",
+    "owner": "_ensure_dns_local_bypass",
+    "command": "nft add rule inet surflare output fib daddr type local accept comment ${_DNS_LOCAL_TAG}",
+    "wrapped": false,
+    "reason": "Appends the local-destination accept when the self-dial guard is the chain's last rule; one rule added, no table replaced."
+  },
+  {
+    "id": "ae8542766038a805512283aa92fbf4cff640bfb73c5bec375e5eec4842545ccd:1",
+    "owner": "_ensure_dns_local_bypass",
+    "command": "nft insert rule inet surflare output fib daddr type local accept comment ${_DNS_LOCAL_TAG}",
+    "wrapped": false,
+    "reason": "Inserts the local-destination accept at the head only when no guard is present; it adds one rule and replaces no table."
+  },
+  {
     "id": "a29e15bfcf32dad0e983935a1b487560b17dd4d32ec8156335bd81fb9b7abf87:1",
     "owner": "_setup_kernel_moat",
     "command": "nft add table inet surflare_moat",
@@ -224,11 +245,11 @@
     "reason": "Replaces CN set contents and adds CN return rules; not the DNS/data chains themselves. Set-level serialization is outside this change."
   },
   {
-    "id": "bf257d7882fbea861b98eaebe5d9cb4feeb8ee0638298969719cf0fc33cca395:1",
-    "owner": "_setup_chnroute",
+    "id": "22ead58786f81d55f43d10603a72ec08a0fd50ce4316ad7ed4cf82764906dd9e:1",
+    "owner": "_load_cn_bypass_sets",
     "command": "nft -f ${_ks_batch}",
     "wrapped": false,
-    "reason": "Replaces CN set contents and adds CN return rules; not the DNS/data chains themselves. Set-level serialization is outside this change."
+    "reason": "Flushes/refills bypass_ipv4 and bypass_ipv6 sets in inet killswitch via atomic batch. It does not modify chains or add rules. Set-level serialization is outside this change."
   },
   {
     "id": "6b8cc6f6739f185e86f229ceb4173d5d0f4bce3ebe5a599d9141213d67a2806c:1",
@@ -287,16 +308,16 @@
     "reason": "Trace table cleanup is independent; surflare table cleanup now calls the shared-lock helper before routing cleanup."
   },
   {
-    "id": "3101ec81430dfa1f4e13f0b0a791b1289adb758134579a103c61197adbe46ce9:1",
+    "id": "cad4f79ff5455db293ba11989f43522bef0c3e33661f0f4749011374bcc77ec8:1",
     "owner": "_ensure_gmail_smtp_ks",
-    "command": "nft add set inet killswitch gmail_smtp { type ipv4_addr; flags interval, timeout; timeout 1h; }",
+    "command": "nft add set inet killswitch gmail_smtp { type ipv4_addr; flags timeout; timeout 1h; }",
     "wrapped": false,
     "reason": "Hot-adds SMTP sets and forward-chain accepts; ensure writes killswitch output, not forward."
   },
   {
-    "id": "1580772215ced290cd41066cc6c49e67a2b1fc04f2fccebab212b49115df346e:1",
+    "id": "d77c1edaa1323e3dfbfee1a595d966572b6acae52929d576c9bc6da56b557177:1",
     "owner": "_ensure_gmail_smtp_ks",
-    "command": "nft add set inet killswitch gmail_smtp6 { type ipv6_addr; flags interval, timeout; timeout 1h; }",
+    "command": "nft add set inet killswitch gmail_smtp6 { type ipv6_addr; flags timeout; timeout 1h; }",
     "wrapped": false,
     "reason": "Hot-adds SMTP sets and forward-chain accepts; ensure writes killswitch output, not forward."
   },
@@ -329,9 +350,9 @@
     "reason": "Hot-adds SMTP sets and forward-chain accepts; ensure writes killswitch output, not forward."
   },
   {
-    "id": "a7d75dcb607ba6acf72ce7d6576249ad6a52e15f7ea151a302a08c1f211289c9:1",
+    "id": "2c136fdac0cd2c61dba0af381c38901ddee2dda299503c5e2a0875c278bc0d34:1",
     "owner": "_ensure_surflare_control_ks",
-    "command": "nft add set inet killswitch surflare_control { type ipv4_addr; flags interval, timeout; timeout 1h; }",
+    "command": "nft add set inet killswitch surflare_control { type ipv4_addr; flags timeout; timeout 1h; }",
     "wrapped": false,
     "reason": "Hot-adds control-plane set/forward accepts; no chain replacement."
   },
@@ -539,6 +560,13 @@
     "reason": "Table replacement uses the shared wrapper. Remaining writes restore bypass-set elements after that transaction."
   },
   {
+    "id": "4103f0ca406ff8ae1859c6b9a969b8323523642731adf79e61f7d79075e99c05:1",
+    "owner": "_ensure_retired_substrate",
+    "command": "nft_apply_locked retired surflare substrate nft -f ${_sub_tmp}",
+    "wrapped": true,
+    "reason": "Atomically replaces inet surflare with the retired type-route output substrate under /var/lock/zoro-exit.lock."
+  },
+  {
     "id": "fd082a15b6a42cb1357c7db7bc1d477c740694a801372a7e00db7cc7148db5d8:1",
     "owner": "_enter_storm_cooldown",
     "command": "nft flush set inet killswitch server_ips",
@@ -551,6 +579,20 @@
     "command": "nft flush set inet killswitch server_ips6",
     "wrapped": false,
     "reason": "Clears server endpoint sets to close forwarding; emergency fail-closed set update, not a chain replacement."
+  },
+  {
+    "id": "041be20a7d3a4c56229090a6982bb4aedf48d0bb27940e793deb24741072b954:1",
+    "owner": "_bypass_ipv4_members",
+    "command": "nft -j list set ${@}",
+    "wrapped": false,
+    "reason": "Read-only set lookup; dynamic set arguments are enrolled conservatively."
+  },
+  {
+    "id": "0715f55e04687ea84ddda7058da12e4708281851ae8bec9006688235c030203c:1",
+    "owner": "_reconcile_bypass_ipv4",
+    "command": "nft_apply_locked IPv4 device bypass nft -f -",
+    "wrapped": true,
+    "reason": "Replaces configured IPv4 bypass membership and its mirrors in one batch under the shared nft lock."
   },
   {
     "id": "835be292dc6f960b69238e592df353c241f160400112e18c9d06332a5043858c:1",
@@ -567,46 +609,11 @@
     "reason": "Refills bypass sets for device address changes. Set-level serialization is outside this change."
   },
   {
-    "id": "f42992362d48835b7bc0b0638b9d307736b337bfc01ed779d02a07dd82ce584e:1",
-    "owner": "_update_bypass_devices",
-    "command": "nft flush set inet sw_lan_tproxy bypass_devices",
-    "wrapped": false,
-    "reason": "Refills bypass sets for device address changes. Set-level serialization is outside this change."
-  },
-  {
-    "id": "6e7078c7785c4e422793b3a3a4f0919c93532b41491623c6cb2976e780765890:1",
-    "owner": "_update_bypass_devices",
-    "command": "nft add element inet sw_lan_tproxy bypass_devices { ${all_ips} }",
-    "wrapped": false,
-    "reason": "Refills bypass sets for device address changes. Set-level serialization is outside this change."
-  },
-  {
     "id": "9d5166f12e960a9a0a5fcf5ad222d69b8aae0f5eb2704c4b2aa7d51058c0e210:1",
     "owner": "_update_bypass_devices",
     "command": "nft -f -",
     "wrapped": false,
     "reason": "Refills bypass sets for device address changes. Set-level serialization is outside this change."
-  },
-  {
-    "id": "9d5166f12e960a9a0a5fcf5ad222d69b8aae0f5eb2704c4b2aa7d51058c0e210:2",
-    "owner": "_update_bypass_devices",
-    "command": "nft -f -",
-    "wrapped": false,
-    "reason": "Refills bypass sets for device address changes. Set-level serialization is outside this change."
-  },
-  {
-    "id": "04144ae6017ea562753bc2ee4973a0bb8535acb607135562b8e6553a486feef2:1",
-    "owner": "_sync_dns_enforce_bypass",
-    "command": "nft -f -",
-    "wrapped": false,
-    "reason": "Updates bypass-set elements in dns_enforce and killswitch, not chain definitions."
-  },
-  {
-    "id": "3bc1e6cc09beb56b3645d6430dc5a4bcb6681e44cdeb82041aa03b530bcbb5dc:1",
-    "owner": "_sync_dns_enforce_bypass",
-    "command": "nft add element inet killswitch bypass_src { ${_auto} }",
-    "wrapped": false,
-    "reason": "Updates bypass-set elements in dns_enforce and killswitch, not chain definitions."
   },
   {
     "id": "c2d113a8edf713a11118bc480315c9075f64a8cf10cbb68d1b7c4599b52fd3ec:1",
@@ -770,38 +777,17 @@
     "reason": "Trace cleanup or IPv6 bypass-set refill; no replacement of ensure-owned chains at these exact sites."
   },
   {
-    "id": "6a08cf2fcaa426a52a6f21be24c7cb7f914130facc8d3af1a75493c6310a38f8:1",
-    "owner": "<top-level>",
+    "id": "0011ea82b3cc807fdb605ae3ce3f8647d5f909e6ce064f56cfcaf9203457bcdd:1",
+    "owner": "_reconcile_bypass_ipv6",
     "command": "nft add element inet sw_lan_tproxy bypass_devices6 { $(command) }",
     "wrapped": false,
-    "reason": "Trace cleanup or IPv6 bypass-set refill; no replacement of ensure-owned chains at these exact sites."
+    "reason": "Refills IPv6 bypass-set elements in sw_lan_tproxy and killswitch; no replacement of ensure-owned chains. Set-level serialization is outside this change."
   },
   {
-    "id": "3bfcb20f9be2ea4ae345e172aa472ce48dc9d26adaaf8b01ff718df3c65618d7:1",
-    "owner": "<top-level>",
+    "id": "ef0edf2c43374f9a284a51008c3838bc22d6ca15201983600a3cd69905c496e4:1",
+    "owner": "_reconcile_bypass_ipv6",
     "command": "nft add element inet killswitch bypass_src6 { $(command) }",
     "wrapped": false,
-    "reason": "Trace cleanup or IPv6 bypass-set refill; no replacement of ensure-owned chains at these exact sites."
-  },
-  {
-    "id": "0a54d0b1154307457cb6515c1a5666193dd96c4d6a41341f4f6c65697fce286b:1",
-    "owner": "_ensure_dns_local_bypass",
-    "command": "nft insert rule inet surflare output position ${next_handle} fib daddr type local accept comment ${_DNS_LOCAL_TAG}",
-    "wrapped": false,
-    "reason": "Inserts the local-destination accept under the guard (or at the head when no guard rule is present); it adds one rule and replaces no table."
-  },
-  {
-    "id": "ae8542766038a805512283aa92fbf4cff640bfb73c5bec375e5eec4842545ccd:1",
-    "owner": "_ensure_dns_local_bypass",
-    "command": "nft insert rule inet surflare output fib daddr type local accept comment ${_DNS_LOCAL_TAG}",
-    "wrapped": false,
-    "reason": "Inserts the local-destination accept at the head only when no guard is present; it adds one rule and replaces no table."
-  },
-  {
-    "id": "6a4e95bc1de15d9ddba1338898b4742f45fddab317ef2a4e89b1d71d0777752b:1",
-    "owner": "_ensure_dns_local_bypass",
-    "command": "nft add rule inet surflare output fib daddr type local accept comment ${_DNS_LOCAL_TAG}",
-    "wrapped": false,
-    "reason": "Appends the local-destination accept when the self-dial guard is the chain's last rule; one rule added, no table replaced."
+    "reason": "Refills IPv6 bypass-set elements in sw_lan_tproxy and killswitch; no replacement of ensure-owned chains. Set-level serialization is outside this change."
   }
 ]

@@ -2,5 +2,325 @@
 # Reload sw_lan_tproxy after firewall restart (nftables hotplug).
 # Placed at /etc/hotplug.d/nftables/20-surflare-lan-tproxy on N100.
 [ "$ACTION" = "load" ] || exit 0
-nft delete table inet sw_lan_tproxy 2>/dev/null || true
-nft -f /etc/surflare-lan-tproxy.nft 2>/dev/null
+_bundle_root=""
+_self_path=""
+IFS=' ' read -r _sub_pid _ </proc/self/stat 2>/dev/null || _sub_pid=""
+for _pid_dir in "/proc/${_sub_pid}" "/proc/$$"; do
+	[ -n "$_self_path" ] && break
+	[ -d "$_pid_dir/fd" ] || continue
+	for _fd in "$_pid_dir"/fd/*; do
+		[ -e "$_fd" ] || continue
+		_t=$(readlink "$_fd" 2>/dev/null) || continue
+		case "$_t" in
+		*/etc/hotplug.d/nftables/20-surflare-lan-tproxy)
+			_self_path="$_t"
+			break
+			;;
+		esac
+	done
+done
+case "$_self_path" in
+*/etc/hotplug.d/nftables/20-surflare-lan-tproxy) ;;
+*)
+	for _cand_src in "$0" "${script:-}" "/etc/hotplug.d/nftables/20-surflare-lan-tproxy"; do
+		[ -n "$_cand_src" ] || continue
+		_try_path=$(readlink -f "$_cand_src" 2>/dev/null || true)
+		case "$_try_path" in
+		*/etc/hotplug.d/nftables/20-surflare-lan-tproxy)
+			_self_path="$_try_path"
+			break
+			;;
+		esac
+	done
+	;;
+esac
+case "$_self_path" in
+*/etc/hotplug.d/nftables/20-surflare-lan-tproxy)
+	_cand_root="${_self_path%/etc/hotplug.d/nftables/20-surflare-lan-tproxy}"
+	[ -s "${_cand_root}/.bundle-release" ] && _bundle_root="$_cand_root"
+	;;
+esac
+_mc="${SURFLARE_MODE_CONF:-/etc/surflare/mode.conf}"
+_sess="surflare"
+if [ -e "$_mc" ] || [ -L "$_mc" ]; then
+	if [ -f "$_mc" ] && [ -r "$_mc" ]; then
+		_sess=$(awk '
+			function unwrap_val(v,    q1, q2) {
+				sub(/^[[:space:]]+/, "", v)
+				sub(/[[:space:]]+$/, "", v)
+				if (length(v) >= 2) {
+					q1 = substr(v, 1, 1)
+					q2 = substr(v, length(v), 1)
+					if ((q1 == "\"" || q1 == "\047") && q1 == q2) {
+						v = substr(v, 2, length(v) - 2)
+						sub(/^[[:space:]]+/, "", v)
+						sub(/[[:space:]]+$/, "", v)
+					}
+				}
+				return v
+			}
+			BEGIN { sess = "surflare"; bad = 0 }
+			{
+				line = $0
+				sub(/\r$/, "", line)
+				sub(/[[:space:]]*#.*$/, "", line)
+				sub(/^[[:space:]]+/, "", line)
+				sub(/[[:space:]]+$/, "", line)
+				if (line == "") next
+				if (line ~ /^MODE=/) {
+					val = unwrap_val(substr(line, 6))
+					if (val !~ /^(rule|global)$/) { bad = 1; exit }
+					next
+				}
+				if (line ~ /^SESSION_MODE=/) {
+					val = unwrap_val(substr(line, 14))
+					if (val == "surflare" || val == "retired") { sess = val; next }
+					bad = 1; exit
+				}
+				bad = 1; exit
+			}
+			END { print (bad ? "unknown" : sess) }
+		' "$_mc" 2>/dev/null || printf 'unknown')
+	else
+		_sess="unknown"
+	fi
+fi
+if [ "$_sess" = "unknown" ]; then
+	logger -t surflare-hotplug "WARN: unrecognized or unreadable SESSION_MODE in $_mc; refusing firewall reload" 2>/dev/null || true
+	exit 1
+fi
+if [ -n "$_bundle_root" ]; then
+	_lan_nft="${SURFLARE_LAN_TPROXY_NFT:-${_bundle_root}/etc/surflare-lan-tproxy.nft}"
+else
+	_lan_nft="${SURFLARE_LAN_TPROXY_NFT:-/etc/surflare-lan-tproxy.nft}"
+fi
+_lock_file="${ZORO_LOCK_FILE:-/var/lock/zoro-exit.lock}"
+mkdir -p "$(dirname "$_lock_file")" 2>/dev/null || true
+_hp_apply_locked() {
+	_hpa_main="$1"
+	_hpa_cn="${2:-}"
+	_hpa_err="${3:-sw_lan_tproxy reload}"
+	_hpa_rc=0
+	(
+		exec 9>>"$_lock_file"
+		_fw=0
+		while ! flock -n 9 2>/dev/null; do
+			_fw=$((_fw + 1))
+			[ "$_fw" -ge 5 ] && exit 75
+			sleep 1
+		done
+		nft -f "$_hpa_main" 2>/dev/null || exit 1
+		if [ -n "$_hpa_cn" ] && [ -s "$_hpa_cn" ]; then
+			nft -f "$_hpa_cn" 2>/dev/null ||
+				logger -t surflare-hotplug "WARN: cn_direct/cn6_direct element load failed during reload" 2>/dev/null || true
+		fi
+	) || _hpa_rc=$?
+	if [ "$_hpa_rc" -ne 0 ]; then
+		logger -t surflare-hotplug "WARN: ${_hpa_err} failed (rc=${_hpa_rc})" 2>/dev/null || true
+		return "$_hpa_rc"
+	fi
+	return 0
+}
+_filter_hotplug_v4() {
+	awk '
+		!/^#/ {
+			sub(/#.*/, "")
+			gsub(/[ \t\r]+/, "\n")
+			n = split($0, a, "\n")
+			for (i = 1; i <= n; i++) {
+				if (a[i] ~ /^((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(\/(3[0-2]|[12]?[0-9]))?$/) {
+					printf "%s%s", (c++ ? "," : ""), a[i]
+				}
+			}
+		}
+	' "$@" 2>/dev/null
+}
+_filter_hotplug_v6() {
+	[ -f "$1" ] || return 0
+	if command -v python3 >/dev/null 2>&1; then
+		python3 -c '
+import ipaddress, sys
+out = []
+with open(sys.argv[1], encoding="utf-8", errors="replace") as fh:
+    for line in fh:
+        for s in line.split("#", 1)[0].split():
+            try:
+                net = ipaddress.ip_network(s, strict=False)
+            except ValueError:
+                continue
+            if net.version == 6:
+                out.append(s)
+sys.stdout.write(",".join(out))
+' "$1" 2>/dev/null
+	else
+		awk '
+			function valid_v4(ip,    a, n, k, v) {
+				n = split(ip, a, ".")
+				if (n != 4) return 0
+				for (k = 1; k <= 4; k++) {
+					if (a[k] !~ /^[0-9]+$/) return 0
+					if (length(a[k]) > 1 && substr(a[k], 1, 1) == "0") return 0
+					v = a[k] + 0
+					if (v < 0 || v > 255) return 0
+				}
+				return 1
+			}
+			function valid_v6(ip,    tmp, dc, parts, np, left, right, nl, nr, k, has_v4) {
+				if (ip !~ /^[0-9a-fA-F:.]+$/ || index(ip, ":") == 0) return 0
+				if (index(ip, ":::") > 0) return 0
+				tmp = ip
+				dc = gsub(/::/, "::", tmp)
+				if (dc > 1) return 0
+				has_v4 = (index(ip, ".") > 0)
+				if (dc == 1) {
+					np = split(ip, parts, "::")
+					nl = (parts[1] == "") ? 0 : split(parts[1], left, ":")
+					nr = (parts[2] == "") ? 0 : split(parts[2], right, ":")
+					if (parts[1] != "" && (parts[1] ~ /^:/ || parts[1] ~ /:$/)) return 0
+					if (parts[2] != "" && (parts[2] ~ /^:/ || parts[2] ~ /:$/)) return 0
+					for (k = 1; k <= nl; k++) {
+						if (left[k] !~ /^[0-9a-fA-F]+$/ || length(left[k]) > 4) return 0
+					}
+					for (k = 1; k <= nr; k++) {
+						if (has_v4 && k == nr) {
+							if (!valid_v4(right[k])) return 0
+						} else {
+							if (right[k] !~ /^[0-9a-fA-F]+$/ || length(right[k]) > 4) return 0
+						}
+					}
+					return (nl + nr + (has_v4 ? 1 : 0) <= 7)
+				}
+				if (ip ~ /^:/ || ip ~ /:$/) return 0
+				np = split(ip, left, ":")
+				if (has_v4) {
+					if (np != 7 || !valid_v4(left[7])) return 0
+					for (k = 1; k <= 6; k++) {
+						if (left[k] !~ /^[0-9a-fA-F]+$/ || length(left[k]) > 4) return 0
+					}
+					return 1
+				}
+				if (np != 8) return 0
+				for (k = 1; k <= 8; k++) {
+					if (left[k] !~ /^[0-9a-fA-F]+$/ || length(left[k]) > 4) return 0
+				}
+				return 1
+			}
+			function valid_v6_cidr(s,    n, p, addr, plen) {
+				n = split(s, p, "/")
+				if (n == 1) return valid_v6(s)
+				if (n != 2) return 0
+				addr = p[1]; plen = p[2]
+				if (plen !~ /^(12[0-8]|1[01][0-9]|[1-9]?[0-9])$/) return 0
+				return valid_v6(addr)
+			}
+			!/^#/ {
+				sub(/#.*/, "")
+				gsub(/[ \t\r]+/, "\n")
+				n = split($0, a, "\n")
+				for (i = 1; i <= n; i++) {
+					if (a[i] != "" && valid_v6_cidr(a[i])) {
+						printf "%s%s", (c++ ? "," : ""), a[i]
+					}
+				}
+			}
+		' "$1" 2>/dev/null
+	fi
+}
+if [ "$_sess" = "retired" ]; then
+	if [ ! -f "$_lan_nft" ] || [ ! -r "$_lan_nft" ] || [ ! -s "$_lan_nft" ]; then
+		logger -t surflare-hotplug "WARN: $_lan_nft missing, unreadable, or empty in SESSION_MODE=retired; preserving existing table" 2>/dev/null || true
+		exit 1
+	fi
+	_tmp=$(mktemp /tmp/hotplug_tproxy.XXXXXX) || exit 1
+	_tmp_cn=$(mktemp /tmp/hotplug_tproxy_cn.XXXXXX) || {
+		rm -f "$_tmp"
+		exit 1
+	}
+	{
+		printf 'destroy table inet sw_lan_tproxy\n'
+		awk '
+			{
+				line = $0
+				if (sub(/\\$/, "", line)) {
+					buf = buf (buf == "" ? "" : "\n") $0
+					joined = joined " " line
+					next
+				}
+				full_raw = (buf == "" ? $0 : buf "\n" $0)
+				full_join = joined " " $0
+				buf = ""; joined = ""
+				if (full_join ~ /tproxy ip to :10800/) {
+					print "        iifname \"br-lan\" meta nfproto ipv4 meta l4proto tcp reject with tcp reset comment \"surflare-retired\""
+				} else {
+					print full_raw
+				}
+			}
+			END {
+				if (buf != "") {
+					if (joined ~ /tproxy ip to :10800/) {
+						print "        iifname \"br-lan\" meta nfproto ipv4 meta l4proto tcp reject with tcp reset comment \"surflare-retired\""
+					} else {
+						print buf
+					}
+				}
+			}
+		' "$_lan_nft"
+	} >"$_tmp" || {
+		rm -f "$_tmp" "$_tmp_cn"
+		exit 1
+	}
+	if ! grep -Eq '^[[:space:]]*table[[:space:]]+inet[[:space:]]+sw_lan_tproxy([[:space:]{]|$)' "$_tmp" ||
+		! grep -q 'comment "surflare-retired"' "$_tmp"; then
+		logger -t surflare-hotplug "WARN: retired transform of $_lan_nft missing table or surflare-retired rule; aborting reload" 2>/dev/null || true
+		rm -f "$_tmp" "$_tmp_cn"
+		exit 1
+	fi
+	_cn_v4=""
+	for _f in /etc/surflare/cn_ipv4.txt /etc/surflare/cn_ipv4_extra.txt; do
+		[ -f "$_f" ] || continue
+		_part=$(_filter_hotplug_v4 "$_f")
+		[ -n "$_part" ] && _cn_v4="${_cn_v4:+${_cn_v4},}${_part}"
+	done
+	_cn_v6=""
+	[ -f /etc/surflare/cn_ipv6.txt ] && _cn_v6=$(_filter_hotplug_v6 /etc/surflare/cn_ipv6.txt)
+	{
+		if [ -n "$_cn_v4" ]; then
+			printf 'add element inet sw_lan_tproxy cn_direct { %s }\n' "$_cn_v4"
+		fi
+		if [ -n "$_cn_v6" ]; then
+			printf 'add element inet sw_lan_tproxy cn6_direct { %s }\n' "$_cn_v6"
+		fi
+	} >"$_tmp_cn"
+	_hp_rc=0
+	_hp_apply_locked "$_tmp" "$_tmp_cn" "sw_lan_tproxy retired reload" || _hp_rc=$?
+	rm -f "$_tmp" "$_tmp_cn"
+	if [ "$_hp_rc" -ne 0 ]; then
+		exit "$_hp_rc"
+	fi
+	if [ -n "$_bundle_root" ]; then
+		_zoro="${ZORO_EXIT_BIN:-${_bundle_root}/usr/bin/zoro-exit}"
+	else
+		_zoro="${ZORO_EXIT_BIN:-/usr/bin/zoro-exit}"
+	fi
+	if [ -x "$_zoro" ]; then
+		"$_zoro" ensure >/dev/null 2>&1 || true
+	fi
+else
+	if [ ! -f "$_lan_nft" ] || [ ! -r "$_lan_nft" ] || [ ! -s "$_lan_nft" ] ||
+		! grep -Eq '^[[:space:]]*table[[:space:]]+inet[[:space:]]+sw_lan_tproxy([[:space:]{]|$)' "$_lan_nft"; then
+		logger -t surflare-hotplug "WARN: $_lan_nft missing, unreadable, empty, or lacks sw_lan_tproxy table; preserving existing table" 2>/dev/null || true
+		exit 1
+	fi
+	_tmp=$(mktemp /tmp/hotplug_tproxy.XXXXXX) || exit 1
+	{
+		printf 'destroy table inet sw_lan_tproxy\n'
+		cat "$_lan_nft"
+	} >"$_tmp" || {
+		rm -f "$_tmp"
+		exit 1
+	}
+	_hp_rc=0
+	_hp_apply_locked "$_tmp" "" "sw_lan_tproxy surflare reload" || _hp_rc=$?
+	rm -f "$_tmp"
+	exit "$_hp_rc"
+fi

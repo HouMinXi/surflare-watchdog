@@ -10,10 +10,9 @@
 2	router/hotplug/30-rps-wan-eth0
 5	router/sbin/set-nic-rings.sh
 122	router/services/procd/smartdns
-46	router/services/procd/surflare-bootlock
 52	router/services/procd/surflare-bpf-keepalive
 12	router/services/procd/surflare-early-detector
-262	router/services/procd/surflare-watchdog
+126	router/services/procd/surflare-watchdog
 327	router/services/surflare-dedicated/surflare-ded-canary
 305	router/services/surflare-dedicated/surflare-ded-reattach
 125	router/services/surflare-dedicated/surflare-dedicated.init
@@ -22,7 +21,6 @@
 112	router/surflare-proxy
 452	router/surflare_route_updater.sh
 47	router/update-cn-domains.sh
-92	router/zoro-exit
 23	scripts/capture_surflare_config.sh
 6	scripts/check-nft-locked-writes.sh
 4	scripts/dedicated-monitor.sh
@@ -32,7 +30,6 @@
 14	scripts/run-tests.sh
 10	scripts/shellcheck-gate.sh
 26	scripts/surflare-hk-24h-observer.sh
-285	scripts/surflare_deploy.sh
 20	scripts/surflare_drift_check.sh
 31	scripts/surflare_drop_init_backups.sh
 53	scripts/surflare_reinstall_router.sh
@@ -47,13 +44,12 @@
 2	surflare-update.sh
 25	surflare_l4_probe.sh
 51	surflare_log_health.sh
-2474	surflare_watchdog.sh
+2191	surflare_watchdog.sh
 378	tests/ded-exit-inject.sh
 304	tests/probe_rca_test.sh
 12	tests/test_b1_invariants.sh
 40	tests/test_b2_invariants.sh
 34	tests/test_bypass_devices6.sh
-49	tests/test_bypass_src_refill.sh
 49	tests/test_cn_dns_direct.sh
 722	tests/test_cn_domain_interval_guard.sh
 237	tests/test_cn_probe_defer.sh
@@ -62,11 +58,9 @@
 403	tests/test_controlplane_lan_bypass.sh
 30	tests/test_cp_behavior_probe.sh
 20	tests/test_cross_validate_smoke.sh
-30	tests/test_deadman_liveness.sh
 58	tests/test_ded_pin_retry.sh
 37	tests/test_dedicated_conf_node.sh
 51	tests/test_deploy_refuse.sh
-71	tests/test_deploy_stdin.sh
 21	tests/test_derp_own_ip.sh
 30	tests/test_drift_check.sh
 40	tests/test_drop_init_backups.sh
@@ -98,7 +92,6 @@
 60	tests/test_stats_backfill.sh
 32	tests/test_stats_node_label.sh
 254	tests/test_stop_semantics.sh
-20	tests/test_stopped_marker_writer.sh
 126	tests/test_storm_cooldown_lift_root.sh
 12	tests/test_suite_isolation.sh
 15	tests/test_suite_lock_fd.sh
@@ -121,4 +114,3 @@
 142	tests/test_watchdog_stamp.sh
 211	tests/test_zoro_mode_loss.sh
 210	tests/test_zoro_quota_alert.sh
-52	tests/test_zoro_uplink_alert.sh

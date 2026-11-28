@@ -23,6 +23,7 @@ if [ "${ZORO_TEST_MODE:-0}" = 1 ] &&
 	STATE_FILE=${ZORO_STATE_FILE:-/etc/zoro-exit.requested}
 	LOCK_FILE=${ZORO_LOCK_FILE:-/var/lock/zoro-exit.lock}
 	CONFIG=${ZORO_CONFIG:-/etc/zoro-n100-primary.json}
+	MODE_CONF=${ZORO_MODE_CONF:-/etc/surflare/mode.conf}
 else
 	NFT=/usr/sbin/nft
 	IP=/sbin/ip
@@ -37,6 +38,7 @@ else
 	STATE_FILE=/etc/zoro-exit.requested
 	LOCK_FILE=/var/lock/zoro-exit.lock
 	CONFIG=/etc/zoro-n100-primary.json
+	MODE_CONF=/etc/surflare/mode.conf
 fi
 
 COMMENT="zoro-exit"
@@ -44,6 +46,10 @@ MARK="0x00000002"
 TABLE=101
 PREF=1000
 PORT=7895
+# The single external resolver this observation queries. It is printed in the
+# output next to the probe result, so the reported scope cannot drift from the
+# address the body actually sends to.
+DNS_PROBE_ADDR=1.1.1.1
 
 log() {
 	"$LOGGER" -t zoro-exit -- "$*" >/dev/null 2>&1 || true
@@ -63,19 +69,152 @@ usage() {
 	exit 2
 }
 
+logical_nft_rules() {
+	# Join wrapped nft -a rules into one logical rule per line (terminated by
+	# `# handle <N>`), preserving any leading `N:` line-number prefix from the
+	# rule's first physical line and skipping structural table/chain headers.
+	awk '
+		{
+			raw = $0
+			ln = ""
+			if (match(raw, /^[0-9]+:/)) {
+				ln = substr(raw, 1, RLENGTH)
+				raw = substr(raw, RLENGTH + 1)
+			}
+			sub(/^[[:space:]]+/, "", raw)
+			sub(/[[:space:]]+$/, "", raw)
+			if (raw == "") next
+			if (buf == "" && (raw ~ /^(table|chain) [^{]*\{([[:space:]]*# handle [0-9]+)?$/ ||
+			    raw ~ /^(type|flags|devices)[[:space:]].*;$/ || raw == "}")) next
+			if (buf == "") {
+				buf_ln = ln
+				buf = raw
+			} else {
+				buf = buf " " raw
+			}
+			if (raw ~ /# handle [0-9]+$/) {
+				print buf_ln buf
+				buf = ""
+				buf_ln = ""
+			}
+		}
+		END {
+			if (buf != "") print buf_ln buf
+		}'
+}
+
 rule_lines() {
-	"$NFT" -a list chain inet sw_lan_tproxy prerouting 2>/dev/null \
-		| grep -F "comment \"$COMMENT\""
+	# Two different ownership models, decided by who declares the chain.
+	# This chain is the one the CLI manages: the tag marks its slot, so a tagged
+	# rule here is this CLI's to replace or remove, including stale and debatable
+	# variants that carry an extra selector. The shared chains are declared by
+	# the watchdog template, and there the tag alone does not own extra
+	# selectors -- `off` and `check` leave those alone and report them.
+	"$NFT" -a list chain inet sw_lan_tproxy prerouting 2>/dev/null |
+		logical_nft_rules |
+		grep -F "comment \"$COMMENT\""
 }
 
 rule_handles() {
 	rule_lines | sed -n 's/.*# handle \([0-9][0-9]*\).*/\1/p'
 }
 
+_nft_proto_norm_awk() {
+	cat <<'EOF'
+	function proto_name(n) {
+		if (n == "1") return "icmp"
+		if (n == "6") return "tcp"
+		if (n == "17") return "udp"
+		if (n == "58") return "ipv6-icmp"
+		return n
+	}
+	function nfproto_name(n) {
+		if (n == "2") return "ipv4"
+		if (n == "10") return "ipv6"
+		return n
+	}
+	function norm_proto_val(v,   res, tok) {
+		res = ""
+		while (match(v, /[0-9]+/)) {
+			tok = substr(v, RSTART, RLENGTH)
+			res = res substr(v, 1, RSTART - 1) proto_name(tok)
+			v = substr(v, RSTART + RLENGTH)
+		}
+		return res v
+	}
+	function norm_nfproto_val(v,   res, tok) {
+		res = ""
+		while (match(v, /[0-9]+/)) {
+			tok = substr(v, RSTART, RLENGTH)
+			res = res substr(v, 1, RSTART - 1) nfproto_name(tok)
+			v = substr(v, RSTART + RLENGTH)
+		}
+		return res v
+	}
+	function norm_protos(s,   out, m, kw, val) {
+		out = ""
+		while (match(s, /(meta l4proto|meta nfproto|ip protocol|ip6 nexthdr)[[:space:]]+(!=[[:space:]]*)?(\{[^}]*\}|[0-9]+)/)) {
+			out = out substr(s, 1, RSTART - 1)
+			m = substr(s, RSTART, RLENGTH)
+			s = substr(s, RSTART + RLENGTH)
+			match(m, /^(meta l4proto|meta nfproto|ip protocol|ip6 nexthdr)[[:space:]]+(!=[[:space:]]*)?/)
+			kw = substr(m, 1, RLENGTH)
+			val = substr(m, RLENGTH + 1)
+			out = out kw (kw ~ /^meta nfproto/ ? norm_nfproto_val(val) : norm_proto_val(val))
+		}
+		return out s
+	}
+EOF
+}
+
+owned_dns_lines() {
+	# A matching tag does not own extra selectors in a shared chain. Claim only
+	# our complete installed DNS bodies and preserve unknown tagged rules.
+	# Callers may prefix line numbers when comparing order in the same dump.
+	logical_nft_rules | awk -v table="$1" -v chain="$2" -v tag="$COMMENT" -v mode="${3:-owned}" \
+		-v mark="$MARK" -v port="$PORT" "$(_nft_proto_norm_awk)"'
+		BEGIN { sub(/^0x0*/, "", mark); mark = "0x0*" mark }
+		{
+			body = $0
+			sub(/^[0-9]+:/, "", body)
+			sub(/[[:space:]]*# handle [0-9]+[[:space:]]*$/, "", body)
+			gsub(/[[:space:]]+/, " ", body)
+			sub(/^ /, "", body)
+			sub(/ $/, "", body)
+			note = " comment \"" tag "\""
+			owned = 0
+			if (length(body) >= length(note) &&
+			    substr(body, length(body) - length(note) + 1) == note) {
+				body = substr(body, 1, length(body) - length(note))
+				# Decorations an operator can legitimately add must not change
+				# ownership: nft renders a counter wherever it was declared, and
+				# a log statement is a diagnostic, not a different rule. Strip
+				# them, then re-squeeze, or an anchored body pattern silently
+				# disowns this CLI own rule and the repair installs a second
+				# one beside it.
+				while (gsub(/(^|[[:space:]])(counter( name "[^"]*")?( packets [0-9]+ bytes [0-9]+)?|log( (prefix "[^"]*"|level (emerg|alert|crit|err|warn|notice|info|debug)|group [0-9]+|snaplen [0-9]+|queue-threshold [0-9]+|flags (all|skuid|ether|ip options|tcp (sequence|options|sequence,options))(,(all|skuid|ether|ip options|tcp (sequence|options|sequence,options)))*))*)([[:space:]]|$)/, " ", body)) {}
+				# quota is not stripped: it changes what the rule matches, so a
+				# rule carrying one is neither accepted as the installed rule nor
+				# removed as a foreign one.
+				gsub(/[[:space:]]+/, " ", body)
+				sub(/^ /, "", body)
+				sub(/ $/, "", body)
+				body = norm_protos(body)
+				if (table == "surflare" && chain == "output" &&
+				    body ~ ("^meta nfproto ipv4 (udp|tcp) dport 53 meta mark set " mark " accept$")) owned = 1
+				if (table == "surflare" && chain == "prerouting" &&
+				    body ~ ("^meta nfproto ipv4 meta l4proto (udp|tcp) meta mark " mark " tproxy ip to :" port " meta mark set " mark " accept$")) owned = 1
+				if (table == "killswitch" && chain == "output" &&
+				    body ~ ("^meta mark " mark " accept$")) owned = 1
+			}
+			if ((mode == "foreign" && !owned) || (mode != "foreign" && owned)) print
+		}'
+}
+
 chain_rules() {
-	# $1 table, $2 chain -> lines tagged with our comment
-	"$NFT" -a list chain inet "$1" "$2" 2>/dev/null \
-		| grep -F "comment \"$COMMENT\""
+	# $1 table, $2 chain -> rules in our complete tagged DNS layout
+	"$NFT" -a list chain inet "$1" "$2" 2>/dev/null |
+		owned_dns_lines "$1" "$2"
 }
 
 chain_handles() {
@@ -115,13 +254,36 @@ dns_preempt_lines() {
 	# without this line; the line is what keeps that true if the rule ever gains a
 	# port or a mark, which is why it is written against the selector and not the
 	# watchdog's tag.
-	awk -v c="comment \"$COMMENT\"" '
-		{ line = $0; sub(/comment "[^"]*"/, "", line) }
-		index($0, c) { next }
+	owned_dns_lines surflare output foreign | awk "$(_nft_proto_norm_awk)"'
+		{
+			line = $0
+			sub(/^[0-9]+:/, "", line)
+			sub(/^[[:space:]]+/, "", line)
+			sub(/[[:space:]]*# handle [0-9]+[[:space:]]*$/, "", line)
+			gsub(/comment "[^"]*"/, "", line)
+			while (gsub(/(^|[[:space:]])log( (prefix "[^"]*"|level (emerg|alert|crit|err|warn|notice|info|debug)|group [0-9]+|snaplen [0-9]+|queue-threshold [0-9]+|flags (all|skuid|ether|ip options|tcp (sequence|options|sequence,options))(,(all|skuid|ether|ip options|tcp (sequence|options|sequence,options)))*))*/, " ", line)) {}
+			gsub(/counter name "[^"]*"/, " ", line)
+			gsub(/reject with (icmp|icmpv6|icmpx)( type [^[:space:]]+)?/, "reject", line)
+			line = norm_protos(line)
+		}
 		line ~ /fib daddr type local/ { next }
 		line ~ /ip6? daddr |oifname |oif "/ { next }
+		line ~ /meta nfproto ipv6/ && line !~ /ipv4/ && line !~ /meta nfproto[[:space:]]*!=[[:space:]]*ipv6/ { next }
+		line ~ /ip6 / && line !~ /ipv4/ { next }
 		line ~ /dport 53([^0-9]|$)|dport \{[^}]*([^0-9]|^)53([^0-9]|$)/ { print; next }
 		line ~ /dport @/ { print; next }
+		# owned_dns_lines ... foreign emits every non-owned rule in surflare
+		# output (both untagged rules and unowned tagged rules). Skip IPv6-only
+		# and non-TCP/non-UDP positive protocol rules (such as ICMP/ICMPv6 drops)
+		# before treating a selector-less verdict rule as a DNS preemptor.
+		line ~ /(^|[[:space:]])ip protocol / && line !~ /(^|[[:space:]])ip protocol[[:space:]]*!=/ && line !~ /(^|[[:space:],{])(tcp|udp)([[:space:],}]|$)/ { next }
+		line ~ /(^|[[:space:]])ip6 nexthdr / && line !~ /(^|[[:space:]])ip6 nexthdr[[:space:]]*!=/ && line !~ /(^|[[:space:],{])(tcp|udp)([[:space:],}]|$)/ { next }
+		line ~ /(^|[[:space:]])meta l4proto / && line !~ /(^|[[:space:]])meta l4proto[[:space:]]*!=/ && line !~ /(^|[[:space:],{])(tcp|udp)([[:space:],}]|$)/ { next }
+		line ~ /(^|[[:space:],{])(icmp|icmpv6|ipv6-icmp|igmp|ah|esp|comp|sctp|dccp|udplite|gre)([[:space:],}]|$)/ &&
+			line !~ /!=[[:space:]]*(\{[^}]*)?(icmp|icmpv6|ipv6-icmp|igmp|ah|esp|comp|sctp|dccp|udplite|gre)/ &&
+			line !~ /(^|[[:space:],{])(tcp|udp)([[:space:],}]|$)/ { next }
+		line ~ /(^|[[:space:]])(accept|drop|reject)([[:space:]]|$)/ &&
+			line !~ /(^|[[:space:]])(dport|sport|saddr|daddr|iifname|oifname|meta mark|ct)([[:space:]]|$)/ { print; next }
 		line ~ /meta mark set/ && line !~ /dport/ { print; next }
 	'
 }
@@ -132,22 +294,22 @@ dns_output_anchor() {
 	# writer cannot anchor on asks for an order the writer can never produce.
 	# Our own rules are excluded -- the rebuild deletes them first, and an
 	# insert at the handle of a rule that no longer exists fails outright.
-	"$NFT" -a list chain inet surflare output 2>/dev/null \
-		| dns_preempt_lines \
-		| head -1 \
-		| sed -n 's/.*# handle \([0-9][0-9]*\).*/\1/p'
+	"$NFT" -a list chain inet surflare output 2>/dev/null |
+		dns_preempt_lines |
+		head -1 |
+		sed -n 's/.*# handle \([0-9][0-9]*\).*/\1/p'
 }
 
 ks_output_anchor() {
 	# Insert before the oif lo accept rule so the accept lands right
 	# after ct state invalid drop (which must stay the chain's first
 	# verdict) and ahead of every other rule.
-	"$NFT" -a list chain inet killswitch output 2>/dev/null \
-		| grep -F 'oif "lo" accept' \
-		| head -1 \
-		| sed -n 's/.*# handle \([0-9][0-9]*\).*/\1/p'
+	"$NFT" -a list chain inet killswitch output 2>/dev/null |
+		logical_nft_rules |
+		grep -F 'oif "lo" accept' |
+		head -1 |
+		sed -n 's/.*# handle \([0-9][0-9]*\).*/\1/p'
 }
-
 dns_rule_ok() {
 	# Verify with the same five predicates the installer repairs with.  Reading
 	# the chains a second way (first match per family) made the two disagree: a
@@ -169,13 +331,13 @@ dns_order_ok() {
 	# missed any rule carrying a counter or another qualifier.  Compare the last
 	# Zoro line against the first foreign one, matched loosely.
 	# shellcheck disable=SC3043  # OpenWrt ash supports local
-	local _dump _last _first
-	_dump=$("$NFT" -a list chain inet surflare output 2>/dev/null) || return 1
+	local _raw _dump _last _first
+	_raw=$("$NFT" -a list chain inet surflare output 2>/dev/null) || return 1
+	_dump=$(printf '%s\n' "$_raw" | logical_nft_rules)
 	# Our side counts only the rules that actually catch DNS: a comment on some
 	# other rule says nothing about ordering.
-	_last=$(printf '%s\n' "$_dump" \
-		| grep -n -E 'dport 53([^0-9]|$)|dport \{ 53[,}]' \
-		| grep -F "comment \"$COMMENT\"" | tail -1 | cut -d: -f1)
+	_last=$(printf '%s\n' "$_dump" | grep -n '' |
+		owned_dns_lines surflare output | tail -1 | cut -d: -f1)
 	# The competing side is exactly what the installer has to step in front of,
 	# so both read the same list and cannot disagree.
 	_first=$(printf '%s\n' "$_dump" | grep -n '' | dns_preempt_lines | head -1 | cut -d: -f1)
@@ -186,29 +348,35 @@ dns_order_ok() {
 
 dns_state() {
 	# ok | missing | misplaced
-	dns_rule_ok || { printf 'missing'; return 0; }
-	dns_order_ok || { printf 'misplaced'; return 0; }
+	dns_rule_ok || {
+		printf 'missing'
+		return 0
+	}
+	dns_order_ok || {
+		printf 'misplaced'
+		return 0
+	}
 	printf 'ok'
 }
 
 dns_prerouting_ok() {
-	# $1 = l4proto; the catch is only useful together with the mark set on the
-	# same rule, so both halves are required.
-	chain_rules surflare prerouting \
-		| grep -F "meta l4proto $1 meta mark $MARK" \
-		| grep -Fq "tproxy ip to :$PORT meta mark set $MARK"
+	# shellcheck disable=SC3043  # OpenWrt ash supports local
+	local _num
+	case "$1" in
+	udp) _num=17 ;;
+	tcp) _num=6 ;;
+	*) _num=$1 ;;
+	esac
+	# Ownership already checks the complete rule; select only the protocol.
+	chain_rules surflare prerouting | grep -Eq "meta l4proto ($1|$_num) "
 }
 
 dns_output_ok() {
-	# $1 = udp|tcp.  The trailing space keeps udp dport 5353 from satisfying a
-	# check that asks for dport 53, and the mark is required on the same rule.
-	chain_rules surflare output \
-		| grep -F "$1 dport 53 " \
-		| grep -Fq "meta mark set $MARK"
+	chain_rules surflare output | grep -Fq "$1 dport 53 "
 }
 
 ks_output_ok() {
-	ks_output_lines | grep -Fq "meta mark $MARK accept"
+	ks_output_lines | grep -q .
 }
 
 ensure_dns_rules() {
@@ -272,8 +440,7 @@ ensure_dns_rules() {
 		# Remove only what was there before this attempt and still carries the
 		# shape we replace: a handle recycled into another writer's rule between
 		# the capture and here fails both tests and stays.
-		for _h in $(dns_output_lines | grep -E "(udp|tcp) dport 53 meta mark set $MARK accept comment \"$COMMENT\"" |
-			chain_handles); do
+		for _h in $(dns_output_lines | chain_handles); do
 			case "$_old_set" in
 			*" $_h "*) "$NFT" delete rule inet surflare output handle "$_h" \
 				2>/dev/null || true ;;
@@ -298,7 +465,8 @@ drop_dns_rules() {
 	for _t_c in "surflare prerouting" "surflare output" "killswitch output"; do
 		# shellcheck disable=SC2086
 		set -- $_t_c
-		_t=$1; _c=$2
+		_t=$1
+		_c=$2
 		# shellcheck disable=SC2086
 		for _h in $(chain_rules "$_t" "$_c" | chain_handles); do
 			"$NFT" delete rule inet "$_t" "$_c" handle "$_h" 2>/dev/null || true
@@ -307,35 +475,111 @@ drop_dns_rules() {
 }
 
 surflare_handle() {
-	"$NFT" -a list chain inet sw_lan_tproxy prerouting 2>/dev/null \
-		| grep -F "tproxy ip to :10800" \
-		| grep -F "meta l4proto tcp" \
-		| sed -n 's/.*# handle \([0-9][0-9]*\).*/\1/p' \
-		| head -1
+	"$NFT" -a list chain inet sw_lan_tproxy prerouting 2>/dev/null |
+		logical_nft_rules |
+		grep -F "tproxy ip to :10800" |
+		grep -E 'meta l4proto (tcp|6)([[:space:]]|$)' |
+		sed -n 's/.*# handle \([0-9][0-9]*\).*/\1/p' |
+		head -1
 }
 
 data_anchor() {
 	# Earliest TCP obstruction wins; a live UDP rule is not a TCP anchor.
 	"$NFT" -a list chain inet sw_lan_tproxy prerouting 2>/dev/null |
-		awk '/iifname "br-lan"/ && /meta l4proto tcp/ &&
+		logical_nft_rules |
+		awk '/iifname "br-lan"/ && /meta l4proto (tcp|6)([[:space:]]|$)/ &&
 		    (/tproxy ip to :10800/ || /reject/) {
 			if (!seen) { sub(/.*# handle /, ""); print; seen=1 }
 		}'
 }
 
 tombstone_handle() {
-	"$NFT" -a list chain inet sw_lan_tproxy prerouting 2>/dev/null \
-		| grep -E 'iifname "br-lan".*meta l4proto tcp reject' \
-		| sed -n 's/.*# handle \([0-9][0-9]*\).*/\1/p' \
-		| head -1
+	"$NFT" -a list chain inet sw_lan_tproxy prerouting 2>/dev/null |
+		logical_nft_rules |
+		awk '/iifname "br-lan"/ && /meta l4proto (tcp|6)([[:space:]]|$)/ && /reject/ {
+			sub(/.*# handle /, ""); print; exit
+		}'
+}
+
+session_mode() {
+	# Missing file is normal (defaults to surflare). Any unreadable, non-regular,
+	# empty-value, or syntactically invalid line in MODE_CONF fails closed as unknown.
+	# shellcheck disable=SC3043  # OpenWrt ash supports local
+	[ -e "$MODE_CONF" ] || [ -L "$MODE_CONF" ] || {
+		printf 'surflare'
+		return 0
+	}
+	[ -f "$MODE_CONF" ] && [ -r "$MODE_CONF" ] || {
+		printf 'unknown'
+		return 0
+	}
+	awk '
+		function unwrap_val(v,    q1, q2) {
+			sub(/^[[:space:]]+/, "", v)
+			sub(/[[:space:]]+$/, "", v)
+			if (length(v) >= 2) {
+				q1 = substr(v, 1, 1)
+				q2 = substr(v, length(v), 1)
+				if ((q1 == "\"" || q1 == "\047") && q1 == q2) {
+					v = substr(v, 2, length(v) - 2)
+					sub(/^[[:space:]]+/, "", v)
+					sub(/[[:space:]]+$/, "", v)
+				}
+			}
+			return v
+		}
+		BEGIN { sess = "surflare"; bad = 0 }
+		{
+			line = $0
+			sub(/\r$/, "", line)
+			sub(/[[:space:]]*#.*$/, "", line)
+			sub(/^[[:space:]]+/, "", line)
+			sub(/[[:space:]]+$/, "", line)
+			if (line == "") next
+			if (line ~ /^MODE=/) {
+				val = unwrap_val(substr(line, 6))
+				if (val !~ /^(rule|global)$/) { bad = 1; exit }
+				next
+			}
+			if (line ~ /^SESSION_MODE=/) {
+				val = unwrap_val(substr(line, 14))
+				if (val == "surflare" || val == "retired") { sess = val; next }
+				bad = 1; exit
+			}
+			bad = 1; exit
+		}
+		END { print (bad ? "unknown" : sess) }
+	' "$MODE_CONF" 2>/dev/null || printf 'unknown'
+}
+
+retired_anchor_handle() {
+	"$NFT" -a list chain inet sw_lan_tproxy prerouting 2>/dev/null |
+		logical_nft_rules |
+		awk '/iifname "br-lan"/ && /meta l4proto (tcp|6)([[:space:]]|$)/ &&
+		    /reject/ && /comment "surflare-retired"/ {
+			if (!seen) { sub(/.*# handle /, ""); print; seen=1 }
+		}'
+}
+
+killswitch_active() {
+	# shellcheck disable=SC3043  # OpenWrt ash supports local
+	local _ks
+	_ks=$("$NFT" list table inet killswitch 2>/dev/null) || return 1
+	printf '%s\n' "$_ks" | awk '
+		/^[[:space:]]*chain (forward|output)[[:space:]]*\{/ { c = $2; next }
+		c != "" && /^[[:space:]]*\}[[:space:]]*$/ { c = ""; next }
+		c != "" && /reject/ { seen[c] = 1 }
+		END { exit !(seen["forward"] && seen["output"]) }
+	'
 }
 
 order_before_tombstone() {
 	# shellcheck disable=SC3043  # OpenWrt ash supports local
-	local _dump _z _t
-	_dump=$("$NFT" -a list chain inet sw_lan_tproxy prerouting 2>/dev/null) || return 1
+	local _raw _dump _z _t
+	_raw=$("$NFT" -a list chain inet sw_lan_tproxy prerouting 2>/dev/null) || return 1
+	_dump=$(printf '%s\n' "$_raw" | logical_nft_rules)
 	_z=$(printf '%s\n' "$_dump" | grep -n -F "comment \"$COMMENT\"" | head -1 | cut -d: -f1)
-	_t=$(printf '%s\n' "$_dump" | grep -n -E 'iifname "br-lan".*meta l4proto tcp reject' | head -1 | cut -d: -f1)
+	_t=$(printf '%s\n' "$_dump" | awk '/iifname "br-lan"/ && /meta l4proto (tcp|6)([[:space:]]|$)/ && /reject/ { print NR; exit }')
 	[ -n "$_z" ] && [ -n "$_t" ] && [ "$_z" -lt "$_t" ]
 }
 
@@ -355,11 +599,12 @@ route_ok() {
 order_ok() {
 	# Handles identify rules, not evaluation order. Compare one chain dump.
 	# shellcheck disable=SC3043
-	local _dump _z _s
-	_dump=$("$NFT" -a list chain inet sw_lan_tproxy prerouting 2>/dev/null) || return 1
+	local _raw _dump _z _s
+	_raw=$("$NFT" -a list chain inet sw_lan_tproxy prerouting 2>/dev/null) || return 1
+	_dump=$(printf '%s\n' "$_raw" | logical_nft_rules)
 	_z=$(printf '%s\n' "$_dump" | grep -n -F "comment \"$COMMENT\"" | head -1 | cut -d: -f1)
 	_s=$(printf '%s\n' "$_dump" | awk '
-		/iifname "br-lan"/ && /meta l4proto tcp/ &&
+		/iifname "br-lan"/ && /meta l4proto (tcp|6)([[:space:]]|$)/ &&
 		(/tproxy ip to :10800/ || /reject/) {if (!n) n=NR}
 		END {if (n) print n}')
 	[ -n "$_z" ] && [ -n "$_s" ] && [ "$_z" -eq "$((_s - 1))" ]
@@ -374,7 +619,12 @@ rule_ok() {
 	[ "$(printf '%s\n' "$_lines" | wc -l)" -eq 1 ] || return 1
 	_line=$(printf '%s\n' "$_lines" |
 		sed 's/[[:space:]]*# handle [0-9][0-9]*[[:space:]]*$//' |
-		awk '{$1=$1; print}')
+		awk "$(_nft_proto_norm_awk)"'{
+			while (gsub(/(^|[[:space:]])(counter( name "[^"]*")?( packets [0-9]+ bytes [0-9]+)?|log( (prefix "[^"]*"|level (emerg|alert|crit|err|warn|notice|info|debug)|group [0-9]+|snaplen [0-9]+|queue-threshold [0-9]+|flags (all|skuid|ether|ip options|tcp (sequence|options|sequence,options))(,(all|skuid|ether|ip options|tcp (sequence|options|sequence,options)))*))*)([[:space:]]|$)/, " ")) {}
+			$0 = norm_protos($0)
+			$1 = $1
+			print
+		}')
 	_expected="iifname \"br-lan\" meta nfproto ipv4 meta l4proto tcp"
 	_expected="$_expected tproxy ip to :$PORT meta mark set $MARK"
 	_expected="$_expected ct mark set 0x00000200 accept comment \"$COMMENT\""
@@ -414,7 +664,7 @@ requested_state() {
 		echo unknown
 	else
 		# Normalize CR/spaces, but never guess an unrecognized value.
-		case "$(tr -d ' \r' < "$STATE_FILE")" in
+		case "$(tr -d ' \r' <"$STATE_FILE")" in
 		on) echo on ;;
 		off) echo off ;;
 		*) echo unknown ;;
@@ -436,7 +686,7 @@ probe_once() {
 		-o /dev/null -w '%{http_code}' -- "$PROBE_URL" 2>/dev/null) || _code=000
 	_probe_code=$_code
 	case "$_code" in
-	200|204) return 0 ;;
+	200 | 204) return 0 ;;
 	*) return 1 ;;
 	esac
 }
@@ -538,13 +788,22 @@ do_on() {
 		_force=1
 	fi
 	nft_ready && chain_ready || die "sw_lan_tproxy is not readable"
+	_sess=$(session_mode)
+	if [ "$_sess" = unknown ] && [ "$_force" -eq 0 ]; then
+		die "unrecognized SESSION_MODE in $MODE_CONF; use 'on --force' to switch anyway"
+	fi
 	sh=$(surflare_handle)
+	_ret=$(retired_anchor_handle)
 	_anchor=$(data_anchor)
-	if [ -z "$sh" ] && [ "$_force" -eq 0 ]; then
+	if [ "$_sess" = retired ]; then
+		if [ -z "$sh" ] && [ -z "$_ret" ] && [ "$_force" -eq 0 ]; then
+			die "Retired TCP reject anchor missing; use 'on --force' to switch anyway"
+		fi
+	elif [ -z "$sh" ] && [ "$_force" -eq 0 ]; then
 		die "Surflare tproxy :10800 rule missing; use 'on --force' to switch anyway"
 	fi
 	if [ -z "$_anchor" ]; then
-		_anchor=$(tombstone_handle)
+		_anchor=${_ret:-$(tombstone_handle)}
 	fi
 	[ -x "$SERVICE" ] || die "xray service missing: $SERVICE"
 	[ -r "$CONFIG" ] || die "xray config missing: $CONFIG"
@@ -609,7 +868,7 @@ do_on() {
 		die "failed to install the DNS exit rules"
 	}
 
-	if ! printf 'on\n' > "$STATE_FILE"; then
+	if ! printf 'on\n' >"$STATE_FILE"; then
 		if [ "$_had_rule" -eq 0 ]; then
 			for h in $(rule_handles); do
 				"$NFT" delete rule inet sw_lan_tproxy prerouting handle "$h" 2>/dev/null || true
@@ -619,7 +878,11 @@ do_on() {
 		fi
 		die "failed to record requested state"
 	fi
-	log "on: LAN TCP -> $PORT; router DNS -> $PORT; Surflare :10800 is configured but not automatic"
+	if [ "$_sess" = retired ]; then
+		log "on: LAN TCP -> $PORT; router DNS -> $PORT (SESSION_MODE=retired)"
+	else
+		log "on: LAN TCP -> $PORT; router DNS -> $PORT; Surflare :10800 is configured but not automatic"
+	fi
 	if [ "$_repair" -eq 1 ]; then
 		printf 'health=repaired\nreason=xray\n'
 	fi
@@ -629,23 +892,40 @@ inspect_zoro_state() {
 	# Absence is certified only by successful reads. A missing table/chain is
 	# valid absence when its parent listing succeeded; a failed read is unknown.
 	# shellcheck disable=SC3043
-	local _tables _table _dump _pair _t _c _handles _rules _routes
+	local _tables _table _raw _dump _pair _t _c _handles _owned _tagged _kept _pres _rules _routes
 	_snapshot_handles=""
 	_snapshot_residue=0
+	_snapshot_preserved=0
 	_snapshot_chains=0
+	_pres=0
 	_tables=$("$NFT" list tables 2>/dev/null) || return 3
 	for _pair in "sw_lan_tproxy prerouting" "surflare prerouting" \
 		"surflare output" "killswitch output"; do
 		# shellcheck disable=SC2086
 		set -- $_pair
-		_t=$1; _c=$2
+		_t=$1
+		_c=$2
 		printf '%s\n' "$_tables" | grep -Fx "table inet $_t" >/dev/null || continue
 		_table=$("$NFT" list table inet "$_t" 2>/dev/null) || return 3
 		printf '%s\n' "$_table" |
 			grep -E "^[[:space:]]*chain $_c \{" >/dev/null || continue
-		_dump=$("$NFT" -a list chain inet "$_t" "$_c" 2>/dev/null) || return 3
+		_raw=$("$NFT" -a list chain inet "$_t" "$_c" 2>/dev/null) || return 3
+		_dump=$(printf '%s\n' "$_raw" | logical_nft_rules)
 		_snapshot_chains=$((_snapshot_chains + 1))
-		_handles=$(printf '%s\n' "$_dump" | awk -v t="$_t" -v c="$_c" '
+		# In the classifier slot this CLI manages (sw_lan_tproxy prerouting),
+		# every tagged rule is ours to replace or remove (including stale/variant
+		# bodies) and nothing there is preserved. In the shared chains declared by
+		# the watchdog template, only exact installed bodies are deleted/kept-tracked;
+		# unknown tagged rules are preserved and counted after the full scan passes.
+		if [ "$_t $_c" = "sw_lan_tproxy prerouting" ]; then
+			_owned=$(printf '%s\n' "$_dump" | grep -F "comment \"$COMMENT\"") || true
+		else
+			_owned=$(printf '%s\n' "$_dump" | owned_dns_lines "$_t" "$_c")
+			_tagged=$(printf '%s\n' "$_dump" | grep -c -F "comment \"$COMMENT\"") || true
+			_kept=$(printf '%s\n' "$_owned" | grep -c .) || true
+			_pres=$((_pres + _tagged - _kept))
+		fi
+		_handles=$(printf '%s\n' "$_owned" | awk -v t="$_t" -v c="$_c" '
 			/comment "zoro-exit"/ {
 				if ($0 !~ /# handle [0-9]+[[:space:]]*$/) {bad=1; next}
 				print t, c, $NF
@@ -664,11 +944,13 @@ $_handles"
 		grep -E "^local default .*table ${TABLE}( |$)" >/dev/null; then
 		_snapshot_residue=1
 	fi
+	_snapshot_preserved=$_pres
 	return 0
 }
 
 remove_snapshot() {
-	# Delete only the handles discovered by the successful preflight snapshot.
+	# Delete all handles discovered by inspect_zoro_state() (all managed-slot
+	# tagged rules in sw_lan_tproxy prerouting plus owned rules in shared chains).
 	# shellcheck disable=SC3043
 	local _t _c _h
 	while read -r _t _c _h; do
@@ -798,16 +1080,34 @@ do_off() {
 	fi
 	acquire_lock
 	inspect_zoro_state || die "nft or route state is not readable; refusing to stop the service while rules may remain"
-	if [ -z "$(surflare_handle)" ] && [ "$_force" -eq 0 ]; then
+	_sess=$(session_mode)
+	if [ "$_sess" = unknown ] && [ "$_force" -eq 0 ]; then
+		die "unrecognized SESSION_MODE in $MODE_CONF; remove the Zoro rule with 'off --force'"
+	elif [ "$_sess" = retired ]; then
+		if [ "$_force" -eq 0 ]; then
+			[ -n "$(retired_anchor_handle)" ] ||
+				die "Retired TCP reject anchor missing; remove the Zoro rule with 'off --force'"
+			killswitch_active ||
+				die "Killswitch table missing in SESSION_MODE=retired; remove the Zoro rule with 'off --force'"
+		fi
+	elif [ -z "$(surflare_handle)" ] && [ "$_force" -eq 0 ]; then
 		die "Surflare tproxy :10800 rule missing; remove the Zoro rule with 'off --force'"
 	fi
 	remove_snapshot
 	inspect_zoro_state || die "cleanup verification is unreadable; refusing to stop the service"
 	[ "$_snapshot_residue" -eq 0 ] || die "Zoro rules or policy route still present after off"
+	if [ "$_snapshot_preserved" -gt 0 ]; then
+		# A tagged rule this CLI does not own is left in place on purpose.
+		# Saying nothing here used to read as a clean removal.
+		log "off: WARN: ${_snapshot_preserved} tagged rule(s) this CLI does not own were left in place"
+		printf 'preserved_tagged_rules=%s\n' "$_snapshot_preserved"
+	fi
 	_stop_rc=0
 	"$SERVICE" stop >/dev/null 2>&1 || _stop_rc=$?
-	printf 'off\n' > "$STATE_FILE" || die "failed to record requested state"
-	if [ -n "$(surflare_handle)" ]; then
+	printf 'off\n' >"$STATE_FILE" || die "failed to record requested state"
+	if [ "$_sess" = retired ]; then
+		log "off: Zoro rule removed; retired reject + killswitch remain active"
+	elif [ -n "$(surflare_handle)" ]; then
 		log "off: LAN TCP -> Surflare :10800"
 	else
 		log "off: Zoro rule removed; LAN TCP has no exit (Surflare :10800 is absent)"
@@ -821,13 +1121,31 @@ do_off() {
 	fi
 }
 
-# The SOCKS probe says nothing about the UDP tproxy :7895 path actually
-# carrying DNS. Resolve a fixed name through a fixed foreign resolver; any
-# well-formed DNS answer (even NXDOMAIN) proves the new exit path works
-# end to end. python3 is already a watchdog dependency on this host.
+# One producer for the DNS observation block, printed whether or not the probe
+# ran. A reply can follow a destination exemption; it does not identify its exit,
+# so the block states the target and the scope and claims no more than that.
+dns_probe_report() {
+	printf 'probe_dns_scope=router-external-ipv4-udp\n'
+	printf 'probe_dns_target=%s\nprobe_dns=%s\n' "$DNS_PROBE_ADDR" "$1"
+	printf 'probe_dns_egress=unverified\ndns_lan=not-checked\n'
+	[ -z "${2:-}" ] || printf 'probe_dns_reason=%s\n' "$2"
+}
+
+# This fixed IPv4 UDP query checks only for a matching transaction id. It does
+# not validate the full DNS answer, identify the exit, or exercise a LAN client.
+# Returns 0 when the reply carries our transaction id, 1 when the probe ran and
+# did not get one, and the shell's own 126/127 when the interpreter could not be
+# executed at all. A missing interpreter is not a failed probe; the caller tells
+# them apart by exit code rather than by a redundant pre-check.
 probe_dns() {
-	"$DNSPY" - <<'PYEOF' 2>/dev/null
-import socket, struct, sys
+	# The interpreter can also die before it sends anything -- a partial or
+	# broken install exits 1 on a failed import, which is indistinguishable from
+	# a real timeout by exit code alone. The body touches this file once it is
+	# about to send, so a 1 without it means the probe never ran.
+	_probe_sent=$(mktemp "${TMPDIR:-/tmp}/zoro-probe.XXXXXX") || _probe_sent=""
+	DNS_PROBE_ADDR="$DNS_PROBE_ADDR" DNS_PROBE_SENT="$_probe_sent" \
+		"$DNSPY" - <<'PYEOF' >/dev/null 2>&1
+import os, socket, struct, sys
 def name(n):
     out = b""
     for part in n.split("."):
@@ -838,20 +1156,58 @@ query = struct.pack(">HHHHHH", tid, 0x0100, 1, 0, 0, 0) + name("cloudflare.com")
 try:
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.settimeout(5)
-    s.sendto(query, ("1.1.1.1", 53))
+    sent = os.environ.get("DNS_PROBE_SENT") or ""
+    if sent:
+        with open(sent, "w") as fh:
+            fh.write("sent")
+    s.sendto(query, (os.environ.get("DNS_PROBE_ADDR") or "1.1.1.1", 53))
     data, _ = s.recvfrom(512)
     rid = struct.unpack(">H", data[:2])[0]
     sys.exit(0 if rid == tid else 1)
-except Exception:
+except socket.timeout:
     sys.exit(1)
+except Exception:
+    # Broke before a verdict: neither a healthy reply nor a failed one.
+    sys.exit(3)
 PYEOF
+	_probe_rc=$?
+	_probe_ran=0
+	[ -n "$_probe_sent" ] && [ -s "$_probe_sent" ] && _probe_ran=1
+	[ -n "$_probe_sent" ] && rm -f "$_probe_sent"
+	# A probe that reported a timeout but never reached the send, or one whose
+	# interpreter died first, gets the no-verdict code so the caller cannot
+	# report a failed query that was never made.
+	if [ "$_probe_rc" -eq 1 ] && [ "$_probe_ran" -eq 0 ]; then
+		return 3
+	fi
+	return "$_probe_rc"
 }
 
 do_check() {
 	[ $# -eq 0 ] || usage
+	_dns_probe_result=skipped
+	_dns_probe_reason=""
+	if _do_check; then
+		_check_rc=0
+	else
+		_check_rc=$?
+	fi
+	dns_probe_report "$_dns_probe_result" "${_dns_probe_reason:-}"
+	# A tagged rule this CLI will not delete is still installed. Every verb that
+	# reports state has to say so, or the next reader sees a clean box.
+	[ "$_snapshot_preserved" -eq 0 ] ||
+		printf 'preserved_tagged_rules=%s\n' "$_snapshot_preserved"
+	return "$_check_rc"
+}
+
+_do_check() {
 	if ! inspect_zoro_state; then
 		report_unknown
 		return 3
+	fi
+	if [ "$_snapshot_chains" -ne 4 ] && [ "$(requested_state)" = on ]; then
+		printf 'mode=lost\nnft=missing\nprobe_scope=socks\nreason=no-table\nprobe_http=skipped\nprobe=skipped\n'
+		return 4
 	fi
 
 	if [ -z "$(rule_handles)" ]; then
@@ -865,7 +1221,7 @@ do_check() {
 			printf 'mode=lost\nnft=ok\nprobe_scope=socks\n'
 			printf 'route=%s\n' "$(route_ok && echo ok || echo missing)"
 			printf 'xray_listening=%s\n' "$(xray_up && echo yes || echo no)"
-			printf 'fallback=%s\n' "$( [ -n "$(surflare_handle)" ] && echo ok || echo missing)"
+			printf 'fallback=%s\n' "$([ -n "$(surflare_handle)" ] && echo ok || echo missing)"
 			printf 'order=missing\n'
 			# The data rule is gone: the DNS rules are what an operator needs to
 			# know about next, and they can survive on their own.
@@ -876,7 +1232,7 @@ do_check() {
 		printf 'mode=off\nnft=ok\nprobe_scope=socks\n'
 		printf 'route=%s\n' "$(route_ok && echo ok || echo missing)"
 		printf 'xray_listening=%s\n' "$(xray_up && echo yes || echo no)"
-		printf 'fallback=%s\n' "$( [ -n "$(surflare_handle)" ] && echo ok || echo missing)"
+		printf 'fallback=%s\n' "$([ -n "$(surflare_handle)" ] && echo ok || echo missing)"
 		printf 'order=missing\n'
 		# A deliberate off that left our DNS rules behind is not healthy:
 		# "off" verifies the same thing and refuses to call it done.
@@ -924,7 +1280,25 @@ do_check() {
 		printf 'probe_http=%s\nprobe=fail\n' "$_probe_code"
 		return 1
 	fi
-	if ! probe_dns; then
+	_dns_rc=0
+	probe_dns || _dns_rc=$?
+	case "$_dns_rc" in
+	0) _dns_probe_result=ok ;;
+	1) _dns_probe_result=fail ;;
+	126 | 127)
+		# The shell could not execute the interpreter, so no query was sent.
+		_dns_probe_result=skipped
+		_dns_probe_reason=interpreter-unavailable
+		;;
+	*)
+		# The probe started but the harness broke before a verdict. That is
+		# neither a healthy reply nor a failed one, and calling it either would
+		# put a claim in the output that nothing measured.
+		_dns_probe_result=skipped
+		_dns_probe_reason=probe-error
+		;;
+	esac
+	if [ "$_dns_rc" -ne 0 ]; then
 		printf 'probe_http=%s\nprobe=fail\n' "$_probe_code"
 		return 1
 	fi
@@ -934,6 +1308,7 @@ do_check() {
 
 do_status() {
 	[ $# -eq 0 ] || usage
+	dns_probe_report skipped
 	if ! inspect_zoro_state; then
 		printf 'mode=unknown\nnft=unreadable\nroute=unknown\nxray_listening=unknown\n'
 		return 3
@@ -954,12 +1329,16 @@ do_status() {
 	printf 'mode=%s\nnft=ok\n' "$mode"
 	printf 'route=%s\n' "$(route_ok && echo ok || echo missing)"
 	printf 'xray_listening=%s\n' "$(xray_up && echo yes || echo no)"
-	printf 'surflare_10800=%s\n' "$( [ -n "$(surflare_handle)" ] && echo yes || echo no)"
+	printf 'surflare_10800=%s\n' "$([ -n "$(surflare_handle)" ] && echo yes || echo no)"
 	_order=missing
 	if [ -n "$(rule_handles)" ]; then
 		data_rule_ready && _order=ok || _order=misplaced
 	fi
 	printf 'order=%s\n' "$_order"
+	# The count is only known once the chains have been read, so it is printed
+	# here and not before the inspection.
+	[ "${_snapshot_preserved:-0}" -eq 0 ] ||
+		printf 'preserved_tagged_rules=%s\n' "$_snapshot_preserved"
 	# Report the DNS dimension whenever the switch is meant to be up: with the
 	# data rule lost is exactly when an operator wants to know whether the DNS
 	# rules survived.  A deliberate off has none to report on.
@@ -975,7 +1354,7 @@ do_status() {
 
 cmd=${1:-status}
 case "$cmd" in
-on|off|ensure|check|status)
+on | off | ensure | check | status)
 	[ $# -gt 0 ] && shift
 	;;
 *) usage ;;
