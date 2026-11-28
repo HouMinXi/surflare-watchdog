@@ -208,10 +208,17 @@ jobs:
             sudo sysctl -w user.max_user_namespaces=62944
           fi
           cat /proc/sys/user/max_user_namespaces
+          echo "check: uid_map"
           unshare -Ur true
+          echo "check: mount propagation"
           unshare -Ur --propagation private true
+          echo "check: bwrap loopback"
           bwrap --unshare-net --dev-bind / / -- /bin/true
-          unshare -Urn sh -c 'ip link set lo up && ip -o link show lo | grep -q "state UNKNOWN\|state UP\|<LOOPBACK,UP"'
+          echo "check: lo comes up inside a netns"
+          # `grep -q` would close the pipe under pipefail and fail on the writer's
+          # SIGPIPE, which reads as a missing capability; read the whole stream instead.
+          unshare -Urn sh -c 'ip link set lo up && ip -o link show lo | grep "state UNKNOWN\|state UP\|<LOOPBACK,UP" > /dev/null'
+          echo "check: awk survives an empty /etc"
           # The suite's own bwrap tests run awk with /etc masked; if the awk link is
           # reverted to the alternatives form this fails here instead of forty
           # assertions deep inside a test.
