@@ -140,7 +140,7 @@ jobs:
 
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends \
-            nftables conntrack bubblewrap ethtool mawk
+            nftables conntrack bubblewrap ethtool gawk
 
           # Ubuntu points /usr/bin/awk at /etc/alternatives/awk, and the tests that run
           # the shipped scripts inside a namespace with an empty /etc (bwrap --tmpfs
@@ -149,7 +149,14 @@ jobs:
           # binary, which is what a workstation has, keeps working. The capability step
           # below runs awk inside an empty /etc, the same way the test does, so this is
           # caught there if the link is ever reverted to the alternatives form.
-          sudo ln -sfn mawk /usr/bin/awk
+          #
+          # gawk rather than mawk because the workstation that runs this suite green has
+          # gawk, and the shipped awk code has to behave the same on both; the router
+          # itself runs BusyBox awk, which is checked separately rather than assumed.
+          sudo ln -sfn gawk /usr/bin/awk
+          echo "awk resolves to $(readlink -f "$(command -v awk)")"
+          awk -W version 2>&1 | head -2 || awk --version 2>&1 | head -2 || true
+          echo "nft is $(nft --version 2>&1 | head -1)"
 
           # The suite calls several tools by absolute path, and a missing one surfaces as
           # a bare "No such file or directory" from inside a captured command, which
