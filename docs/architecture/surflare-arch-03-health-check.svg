@@ -1,0 +1,185 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1420" height="868" viewBox="0 0 1420 868" role="img">
+  <defs>
+  <filter id="cardShadow" x="-4%" y="-4%" width="108%" height="112%">
+  <feDropShadow dx="0" dy="2" stdDeviation="2.5" flood-color="#0F172A" flood-opacity="0.06"/>
+  </filter>
+  <filter id="pillShadow" x="-5%" y="-10%" width="110%" height="120%">
+  <feDropShadow dx="0" dy="1" stdDeviation="1.5" flood-color="#0F172A" flood-opacity="0.05"/>
+  </filter>
+  <marker id="arr-blue" viewBox="0 0 10 8" refX="8.5" refY="4" markerWidth="7" markerHeight="6" orient="auto"><path d="M 0 0.8 L 9 4 L 0 7.2 z" fill="#2563EB"/></marker>
+  <marker id="arr-cyan" viewBox="0 0 10 8" refX="8.5" refY="4" markerWidth="7" markerHeight="6" orient="auto"><path d="M 0 0.8 L 9 4 L 0 7.2 z" fill="#0891B2"/></marker>
+  <marker id="arr-green" viewBox="0 0 10 8" refX="8.5" refY="4" markerWidth="7" markerHeight="6" orient="auto"><path d="M 0 0.8 L 9 4 L 0 7.2 z" fill="#059669"/></marker>
+  <marker id="arr-red" viewBox="0 0 10 8" refX="8.5" refY="4" markerWidth="7" markerHeight="6" orient="auto"><path d="M 0 0.8 L 9 4 L 0 7.2 z" fill="#DC2626"/></marker>
+  <marker id="arr-amber" viewBox="0 0 10 8" refX="8.5" refY="4" markerWidth="7" markerHeight="6" orient="auto"><path d="M 0 0.8 L 9 4 L 0 7.2 z" fill="#D97706"/></marker>
+  <marker id="arr-slate" viewBox="0 0 10 8" refX="8.5" refY="4" markerWidth="7" markerHeight="6" orient="auto"><path d="M 0 0.8 L 9 4 L 0 7.2 z" fill="#64748B"/></marker>
+  <marker id="arr-violet" viewBox="0 0 10 8" refX="8.5" refY="4" markerWidth="7" markerHeight="6" orient="auto"><path d="M 0 0.8 L 9 4 L 0 7.2 z" fill="#7C3AED"/></marker>
+  </defs>
+  <rect x="1" y="1" width="1418" height="866" rx="16" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.5"/>
+  <text x="32" y="36" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="20" font-weight="700" fill="#0F172A">EasyLAN Egress: Detection, First-Fault &amp; Alerting</text>
+  <text x="32" y="58" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#475569">Multi-plane detectors -&gt; synchronous pre-recovery snapshot &amp; direct dual-route alerts</text>
+  <rect x="1254" y="27" width="134" height="24" rx="12" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
+  <line x1="1264" y1="39" x2="1284" y2="39" stroke="#DC2626" stroke-width="2.4"/>
+  <circle cx="1283" cy="39" r="2.5" fill="#DC2626"/>
+  <text x="1291" y="43" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#334155">Alert / Fallback</text>
+  <rect x="1105" y="27" width="139" height="24" rx="12" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
+  <line x1="1115" y1="39" x2="1135" y2="39" stroke="#D97706" stroke-width="2.4"/>
+  <circle cx="1134" cy="39" r="2.5" fill="#D97706"/>
+  <text x="1142" y="43" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#334155">First-Fault Save</text>
+  <rect x="957" y="27" width="138" height="24" rx="12" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
+  <line x1="967" y1="39" x2="987" y2="39" stroke="#059669" stroke-width="2.4" stroke-dasharray="4 3"/>
+  <circle cx="986" cy="39" r="2.5" fill="#059669"/>
+  <text x="994" y="43" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#334155">Probe / Compare</text>
+  <line x1="32" y1="76" x2="1388" y2="76" stroke="#E2E8F0" stroke-width="1"/>
+  <rect x="32" y="92" width="414" height="752" rx="12" fill="#EFF6FF" stroke="#93C5FD" stroke-width="1.5"/>
+  <rect x="44" y="102" width="216" height="22" rx="6" fill="#1D4ED8"/>
+  <text x="54" y="117" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#FFFFFF">1. MULTI-PLANE DETECTORS</text>
+  <text x="432" y="117" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" fill="#2563EB">periodic &amp; on-demand</text>
+  <rect x="502" y="92" width="414" height="752" rx="12" fill="#FFFBEB" stroke="#FCD34D" stroke-width="1.5"/>
+  <rect x="514" y="102" width="239" height="22" rx="6" fill="#B45309"/>
+  <text x="524" y="117" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#FFFFFF">2. FIRST-FAULT PRESERVATION</text>
+  <text x="902" y="117" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" fill="#D97706">sync before recovery</text>
+  <rect x="972" y="92" width="416" height="752" rx="12" fill="#FEF2F2" stroke="#FCA5A5" stroke-width="1.5"/>
+  <rect x="984" y="102" width="199" height="22" rx="6" fill="#B91C1C"/>
+  <text x="994" y="117" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#FFFFFF">3. DUAL-ROUTE ALERTING</text>
+  <text x="1374" y="117" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" fill="#DC2626">out-of-band</text>
+  <rect x="48" y="162" width="382" height="166" rx="8" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.2" filter="url(#cardShadow)"/>
+  <rect x="48" y="168" width="4" height="154" rx="2" fill="#2563EB"/>
+  <text x="62" y="186" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#0F172A">Surflare Health Engine</text>
+  <line x1="62" y1="195" x2="418" y2="195" stroke="#F1F5F9" stroke-width="1"/>
+  <text x="62" y="211" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Layer 1: PID + :10800 + surflare + rule 100</text>
+  <text x="62" y="227" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Layer 2: 7 parallel probes (first pass wins;</text>
+  <text x="62" y="243" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">  Probe 7 logs inet surflare -&gt; :10800 path)</text>
+  <text x="62" y="259" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Wait &gt;=3s for google + CN _control_probe</text>
+  <text x="62" y="275" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">5s degraded / 15s x3/900s + grace 240s dead</text>
+  <text x="62" y="291" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">503&gt;=5: PROXY_BROKEN (OK) / rotate (ISO)</text>
+  <rect x="48" y="342" width="382" height="152" rx="8" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.2" filter="url(#cardShadow)"/>
+  <rect x="48" y="348" width="4" height="140" rx="2" fill="#7C3AED"/>
+  <text x="62" y="366" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#0F172A">Zoro Uplink &amp; Mode Monitor</text>
+  <line x1="62" y1="375" x2="418" y2="375" stroke="#F1F5F9" stroke-width="1"/>
+  <text x="62" y="391" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.8" fill="#6D28D9">Checks every ZORO_UPLINK_INTERVAL=300s (also storm)</text>
+  <text x="62" y="407" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Exact rule match in sw_lan_tproxy, surflare, ks</text>
+  <text x="62" y="423" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">SOCKS5 :7890 HTTP probe tracks HTTP + curl rc</text>
+  <text x="62" y="439" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Mode loss triggers zoro-exit ensure (bounded 25s)</text>
+  <text x="62" y="455" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Alerts ZORO_UPLINK_DOWN / ZORO_MODE_LOST</text>
+  <rect x="48" y="508" width="382" height="144" rx="8" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.2" filter="url(#cardShadow)"/>
+  <rect x="48" y="514" width="4" height="132" rx="2" fill="#059669"/>
+  <text x="62" y="532" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#0F172A">SmartDNS, Range Guard &amp; fw4</text>
+  <line x1="62" y1="541" x2="418" y2="541" stroke="#F1F5F9" stroke-width="1"/>
+  <text x="62" y="557" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">SmartDNS :6053 probe -&gt; restart + 3/600s cap</text>
+  <text x="62" y="573" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">_guard_cn_domain_ranges (60s): wide span fix</text>
+  <text x="62" y="589" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">_check_fw4_health (300s) -&gt; reload / restart</text>
+  <text x="62" y="605" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Logs FW4_MASQUERADE_MISSING; alerts</text>
+  <rect x="48" y="666" width="382" height="162" rx="8" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.2" filter="url(#cardShadow)"/>
+  <rect x="48" y="672" width="4" height="150" rx="2" fill="#059669"/>
+  <text x="62" y="690" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#0F172A">Independent Client Measurement</text>
+  <line x1="62" y1="699" x2="418" y2="699" stroke="#F1F5F9" stroke-width="1"/>
+  <text x="62" y="715" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.8" fill="#047857">scripts/easylan_client_probe.py (CLI / netns lab)</text>
+  <text x="62" y="731" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Tests DNS resolution &amp; HTTP data separately</text>
+  <text x="62" y="747" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Checks cold upstream vs warm cache queries</text>
+  <text x="62" y="763" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Covers IPv4/IPv6 + UDP/TCP + ordinary vs bypass</text>
+  <text x="62" y="779" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Validates router claims vs client witness logs</text>
+  <rect x="518" y="162" width="368" height="174" rx="8" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.2" filter="url(#cardShadow)"/>
+  <rect x="518" y="168" width="4" height="162" rx="2" fill="#D97706"/>
+  <rect x="788" y="172" width="88" height="18" rx="4" fill="#F1F5F9" stroke="#CBD5E1" stroke-width="0.8"/>
+  <text x="832.0" y="184.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="600" fill="#334155">pre-recovery</text>
+  <text x="532" y="186" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#0F172A">Hook: _capture_first_fault()</text>
+  <line x1="532" y1="195" x2="874" y2="195" stroke="#F1F5F9" stroke-width="1"/>
+  <text x="532" y="211" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Runs BEFORE recovery mutates kernel/process state:</text>
+  <text x="532" y="227" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.8" fill="#B45309">  _remove_surflare_table / ip rule del / connect</text>
+  <text x="532" y="243" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.8" fill="#B45309">  firewall reload / zoro-exit ensure</text>
+  <text x="532" y="259" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Protected by flock + symlink checks (no injects)</text>
+  <text x="532" y="275" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Records 12 fault triggers across four planes:</text>
+  <text x="532" y="291" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">  AUTH_EXPIRED, LOCAL_FAIL, TCP_BLOCK, CN_EXIT,</text>
+  <text x="532" y="307" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">  PROXY_BROKEN, ZORO_*, FW4_MASQUERADE_MISSING</text>
+  <rect x="518" y="354" width="368" height="148" rx="8" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.2" filter="url(#cardShadow)"/>
+  <rect x="518" y="360" width="4" height="136" rx="2" fill="#DC2626"/>
+  <rect x="807" y="364" width="69" height="18" rx="4" fill="#F1F5F9" stroke="#CBD5E1" stroke-width="0.8"/>
+  <text x="841.5" y="376.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="600" fill="#334155">immutable</text>
+  <text x="532" y="378" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#0F172A">Pinned Initial Record: first_fault.json</text>
+  <line x1="532" y1="387" x2="874" y2="387" stroke="#F1F5F9" stroke-width="1"/>
+  <text x="532" y="403" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.8" fill="#334155">Dir: /var/log/surflare/first-fault (0700 / 0600)</text>
+  <text x="532" y="419" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.8" fill="#B45309">Retention: FIRST_FAULT_RETENTION_S = 86400s</text>
+  <text x="532" y="435" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Preserves initial fault across secondary cascades,</text>
+  <text x="532" y="451" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">daemon restarts, healthy exports, and clock steps</text>
+  <text x="532" y="467" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Never evicted until retention window expires</text>
+  <rect x="518" y="520" width="368" height="148" rx="8" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.2" filter="url(#cardShadow)"/>
+  <rect x="518" y="526" width="4" height="136" rx="2" fill="#059669"/>
+  <rect x="794" y="530" width="82" height="18" rx="4" fill="#F1F5F9" stroke="#CBD5E1" stroke-width="0.8"/>
+  <text x="835.0" y="542.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="600" fill="#334155">per-episode</text>
+  <text x="532" y="544" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#0F172A">Episode Tracker &amp; Incident Archive</text>
+  <line x1="532" y1="553" x2="874" y2="553" stroke="#F1F5F9" stroke-width="1"/>
+  <text x="532" y="569" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.8" fill="#047857">current_episode.json: latest episode onset record</text>
+  <text x="532" y="585" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.8" fill="#334155">incidents/: keeps FIRST_FAULT_MAX_RECORDS=10</text>
+  <text x="532" y="601" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">_resolve_first_fault_episode clears plane flag</text>
+  <text x="532" y="617" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">after verified recovery for next clean onset</text>
+  <text x="532" y="633" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">incidents.jsonl retains bounded 200-line history</text>
+  <rect x="518" y="686" width="368" height="142" rx="8" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.2" filter="url(#cardShadow)"/>
+  <rect x="518" y="692" width="4" height="130" rx="2" fill="#2563EB"/>
+  <rect x="800" y="696" width="76" height="18" rx="4" fill="#F1F5F9" stroke="#CBD5E1" stroke-width="0.8"/>
+  <text x="838.0" y="708.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="600" fill="#334155">diag_state</text>
+  <text x="532" y="710" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#0F172A">Mutable Latest-State View</text>
+  <line x1="532" y1="719" x2="874" y2="719" stroke="#F1F5F9" stroke-width="1"/>
+  <text x="532" y="735" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.8" fill="#1D4ED8">/var/log/surflare/diag_state.json (live state)</text>
+  <text x="532" y="751" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.8" fill="#1D4ED8">/var/log/surflare_events.jsonl (event ledger)</text>
+  <text x="532" y="767" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Consumed by advisory diagnosis and observers</text>
+  <text x="532" y="783" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Updates never erase pinned initial evidence in</text>
+  <text x="532" y="799" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">first_fault.json or incident archive snapshots</text>
+  <rect x="988" y="162" width="384" height="152" rx="8" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.2" filter="url(#cardShadow)"/>
+  <rect x="988" y="168" width="4" height="140" rx="2" fill="#D97706"/>
+  <rect x="1317" y="172" width="45" height="18" rx="4" fill="#F1F5F9" stroke="#CBD5E1" stroke-width="0.8"/>
+  <text x="1339.5" y="184.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="600" fill="#334155">flock</text>
+  <text x="1002" y="186" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#0F172A">Channel Lock &amp; Suppression Gate</text>
+  <line x1="1002" y1="195" x2="1360" y2="195" stroke="#F1F5F9" stroke-width="1"/>
+  <text x="1002" y="211" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Zoro uplink: dir lock + zoro_uplink_down.stamp</text>
+  <text x="1002" y="227" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Zoro mode loss: zoro_mode_lost.stamp.lock (1h)</text>
+  <text x="1002" y="243" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Zoro stamps write ONLY after delivery succeeds;</text>
+  <text x="1002" y="259" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">smartdns_exhausted.stamp stamps pre-dispatch.</text>
+  <text x="1002" y="275" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Failed Zoro sends retry on the next check cycle.</text>
+  <rect x="988" y="330" width="384" height="208" rx="8" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.2" filter="url(#cardShadow)"/>
+  <rect x="988" y="336" width="4" height="196" rx="2" fill="#2563EB"/>
+  <rect x="1286" y="340" width="76" height="18" rx="4" fill="#F1F5F9" stroke="#CBD5E1" stroke-width="0.8"/>
+  <text x="1324.0" y="352.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="600" fill="#334155">direct LAN</text>
+  <text x="1002" y="354" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#0F172A">Route 1: LAN Alert Bridge</text>
+  <line x1="1002" y1="363" x2="1360" y2="363" stroke="#F1F5F9" stroke-width="1"/>
+  <text x="1002" y="379" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.8" fill="#1D4ED8">Target: http://&lt;alert-bridge&gt;:8377/alert</text>
+  <text x="1002" y="395" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.8" fill="#334155">deploy/x500/alert-bridge.py (24h dedup)</text>
+  <text x="1002" y="411" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Dialed with curl --noproxy &quot;*&quot; over br-lan</text>
+  <text x="1002" y="427" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Independent of broken WAN tunnel or DNS state</text>
+  <text x="1002" y="443" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Auth: X-Bridge-Token shared secret header</text>
+  <text x="1002" y="459" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Rejects empty reply; checks JSON &quot;status&quot; field:</text>
+  <text x="1002" y="475" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">  bridge ok|suppressed; client accepts deduped</text>
+  <rect x="988" y="564" width="384" height="264" rx="8" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.2" filter="url(#cardShadow)"/>
+  <rect x="988" y="570" width="4" height="252" rx="2" fill="#DC2626"/>
+  <rect x="1311" y="574" width="51" height="18" rx="4" fill="#F1F5F9" stroke="#CBD5E1" stroke-width="0.8"/>
+  <text x="1336.5" y="586.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="600" fill="#334155">CN WAN</text>
+  <text x="1002" y="588" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#0F172A">Route 2: Direct CN ServerChan</text>
+  <line x1="1002" y1="597" x2="1360" y2="597" stroke="#F1F5F9" stroke-width="1"/>
+  <text x="1002" y="613" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Entered only if Route 1 fails and fallback enabled</text>
+  <text x="1002" y="629" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">DNS resolved via cn_dns_direct (direct WAN path)</text>
+  <text x="1002" y="645" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Routed direct via @cn_output / @bypass_ipv4</text>
+  <text x="1002" y="661" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.8" fill="#B45309">Quota: SERVERCHAN_DAILY_CAP = 3 under flock</text>
+  <text x="1002" y="677" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Counts reserve before HTTP POST; rolls back slot</text>
+  <text x="1002" y="693" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">immediately if curl fails or payload invalid</text>
+  <text x="1002" y="709" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Rejects empty bodies, HTML error pages, and any</text>
+  <text x="1002" y="725" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.8" fill="#B91C1C">non-zero / missing JSON &quot;code&quot; or &quot;errno&quot; on HTTP 200</text>
+  <text x="1002" y="741" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Range guard absent_* / parse uses 8x throttle window</text>
+  <path d="M 430 242 L 518 242" fill="none" stroke="#D97706" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-amber)"/>
+  <rect x="453.5" y="215.0" width="41" height="18" rx="4" fill="#FFFFFF" stroke="#D97706" stroke-width="1"/>
+  <text x="474.0" y="227.5" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#D97706">onset</text>
+  <path d="M 430 418 L 456.0 418.0 Q 464 418 464.0 410.0 L 464.0 276.0 Q 464 268 472.0 268.0 L 518 268" fill="none" stroke="#D97706" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-amber)"/>
+  <path d="M 430 568 L 476.0 568.0 Q 484 568 484.0 560.0 L 484.0 302.0 Q 484 294 492.0 294.0 L 518 294" fill="none" stroke="#D97706" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-amber)"/>
+  <path d="M 430 746 L 466.0 746.0 Q 474 746 474.0 738.0 L 474.0 628.0 Q 474 620 466.0 620.0 L 430 620" fill="none" stroke="#059669" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="5 4" marker-end="url(#arr-green)"/>
+  <rect x="453.0" y="677.0" width="42" height="18" rx="4" fill="#FFFFFF" stroke="#059669" stroke-width="1"/>
+  <text x="474.0" y="689.5" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#059669">verify</text>
+  <path d="M 702 336 L 702 354" fill="none" stroke="#D97706" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-amber)"/>
+  <path d="M 886 312 L 894.7 312.0 Q 902 312 902.0 319.3 L 902.0 586.7 Q 902 594 894.7 594.0 L 886 594" fill="none" stroke="#D97706" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-amber)"/>
+  <path d="M 48 580 L 43.1 580.0 Q 39 580 39.0 575.9 L 39.0 152.0 Q 39 144 47.0 144.0 L 240 144" fill="none" stroke="#DC2626" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 48 418 L 39 418" fill="none" stroke="#DC2626" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 240 162 L 240.0 152.0 Q 240 144 248.0 144.0 L 1172.0 144.0 Q 1180 144 1180.0 152.0 L 1180 162" fill="none" stroke="#DC2626" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-red)"/>
+  <rect x="631.5" y="135.0" width="155" height="18" rx="4" fill="#FFFFFF" stroke="#DC2626" stroke-width="1"/>
+  <text x="709.0" y="147.5" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#DC2626">detectors -&gt; _deliver_alert()</text>
+  <path d="M 1180 314 L 1180 330" fill="none" stroke="#DC2626" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-red)"/>
+  <path d="M 1180 538 L 1180 564" fill="none" stroke="#DC2626" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-red)"/>
+  <rect x="1189.5" y="542.0" width="49" height="18" rx="4" fill="#FFFFFF" stroke="#DC2626" stroke-width="1"/>
+  <text x="1214.0" y="554.5" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#DC2626">if down</text>
+</svg>

@@ -1,0 +1,222 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1420" height="958" viewBox="0 0 1420 958" role="img">
+  <defs>
+  <filter id="cardShadow" x="-4%" y="-4%" width="108%" height="112%">
+  <feDropShadow dx="0" dy="2" stdDeviation="2.5" flood-color="#0F172A" flood-opacity="0.06"/>
+  </filter>
+  <filter id="pillShadow" x="-5%" y="-10%" width="110%" height="120%">
+  <feDropShadow dx="0" dy="1" stdDeviation="1.5" flood-color="#0F172A" flood-opacity="0.05"/>
+  </filter>
+  <marker id="arr-blue" viewBox="0 0 10 8" refX="8.5" refY="4" markerWidth="7" markerHeight="6" orient="auto"><path d="M 0 0.8 L 9 4 L 0 7.2 z" fill="#2563EB"/></marker>
+  <marker id="arr-cyan" viewBox="0 0 10 8" refX="8.5" refY="4" markerWidth="7" markerHeight="6" orient="auto"><path d="M 0 0.8 L 9 4 L 0 7.2 z" fill="#0891B2"/></marker>
+  <marker id="arr-green" viewBox="0 0 10 8" refX="8.5" refY="4" markerWidth="7" markerHeight="6" orient="auto"><path d="M 0 0.8 L 9 4 L 0 7.2 z" fill="#059669"/></marker>
+  <marker id="arr-red" viewBox="0 0 10 8" refX="8.5" refY="4" markerWidth="7" markerHeight="6" orient="auto"><path d="M 0 0.8 L 9 4 L 0 7.2 z" fill="#DC2626"/></marker>
+  <marker id="arr-amber" viewBox="0 0 10 8" refX="8.5" refY="4" markerWidth="7" markerHeight="6" orient="auto"><path d="M 0 0.8 L 9 4 L 0 7.2 z" fill="#D97706"/></marker>
+  <marker id="arr-slate" viewBox="0 0 10 8" refX="8.5" refY="4" markerWidth="7" markerHeight="6" orient="auto"><path d="M 0 0.8 L 9 4 L 0 7.2 z" fill="#64748B"/></marker>
+  <marker id="arr-violet" viewBox="0 0 10 8" refX="8.5" refY="4" markerWidth="7" markerHeight="6" orient="auto"><path d="M 0 0.8 L 9 4 L 0 7.2 z" fill="#7C3AED"/></marker>
+  </defs>
+  <rect x="1" y="1" width="1418" height="956" rx="16" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.5"/>
+  <text x="32" y="36" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="20" font-weight="700" fill="#0F172A">EasyLAN Egress: Lifecycle State Machine &amp; Atomic Deployment</text>
+  <text x="32" y="58" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#475569">Boot protection, dual session modes (surflare vs retired), and versioned release / deadman rollback</text>
+  <rect x="1248" y="27" width="140" height="24" rx="12" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
+  <line x1="1258" y1="39" x2="1278" y2="39" stroke="#D97706" stroke-width="2.4" stroke-dasharray="4 3"/>
+  <circle cx="1277" cy="39" r="2.5" fill="#D97706"/>
+  <text x="1285" y="43" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#334155">Recovery / Retry</text>
+  <rect x="1091" y="27" width="147" height="24" rx="12" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
+  <line x1="1101" y1="39" x2="1121" y2="39" stroke="#DC2626" stroke-width="2.4"/>
+  <circle cx="1120" cy="39" r="2.5" fill="#DC2626"/>
+  <text x="1128" y="43" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#334155">Failure / Rollback</text>
+  <rect x="962" y="27" width="119" height="24" rx="12" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
+  <line x1="972" y1="39" x2="992" y2="39" stroke="#059669" stroke-width="2.4"/>
+  <circle cx="991" cy="39" r="2.5" fill="#059669"/>
+  <text x="999" y="43" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#334155">Retired Mode</text>
+  <rect x="836" y="27" width="116" height="24" rx="12" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
+  <line x1="846" y1="39" x2="866" y2="39" stroke="#2563EB" stroke-width="2.4"/>
+  <circle cx="865" cy="39" r="2.5" fill="#2563EB"/>
+  <text x="873" y="43" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#334155">Normal Flow</text>
+  <line x1="32" y1="76" x2="1388" y2="76" stroke="#E2E8F0" stroke-width="1"/>
+  <rect x="32" y="92" width="1356" height="150" rx="12" fill="#F1F5F9" stroke="#94A3B8" stroke-width="1.5"/>
+  <rect x="44" y="102" width="336" height="22" rx="6" fill="#334155"/>
+  <text x="54" y="117" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#FFFFFF">OPENWRT / ISTOREOS BOOT &amp; MODE SELECTION</text>
+  <text x="1374" y="117" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" fill="#475569">procd order</text>
+  <rect x="48" y="132" width="360" height="98" rx="8" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.2" filter="url(#cardShadow)"/>
+  <rect x="48" y="138" width="4" height="86" rx="2" fill="#DC2626"/>
+  <text x="62" y="156" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#0F172A">1. surflare-bootlock (START=18)</text>
+  <line x1="62" y1="165" x2="396" y2="165" stroke="#F1F5F9" stroke-width="1"/>
+  <text x="62" y="181" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Blocks non-LAN br-lan forward before firewall</text>
+  <text x="62" y="197" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">120s auto-remove only in surflare mode;</text>
+  <text x="62" y="213" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">retained in retired/unknown until killswitch</text>
+  <rect x="458" y="132" width="420" height="98" rx="8" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.2" filter="url(#cardShadow)"/>
+  <rect x="458" y="138" width="4" height="86" rx="2" fill="#0891B2"/>
+  <text x="472" y="156" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#0F172A">2. firewall (fw4) &amp; hotplug 20-surflare-lan-tproxy</text>
+  <line x1="472" y1="165" x2="866" y2="165" stroke="#F1F5F9" stroke-width="1"/>
+  <text x="472" y="181" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Reloads sw_lan_tproxy under /var/lock/zoro-exit.lock</text>
+  <text x="472" y="197" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Retired mode swaps :10800 -&gt; surflare-retired RST</text>
+  <text x="472" y="213" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Skips reload on unknown SESSION_MODE</text>
+  <rect x="928" y="132" width="444" height="98" rx="8" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.2" filter="url(#cardShadow)"/>
+  <rect x="928" y="138" width="4" height="86" rx="2" fill="#2563EB"/>
+  <text x="942" y="156" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#0F172A">3. surflare-watchdog (START=95) &amp; mode.conf</text>
+  <line x1="942" y1="165" x2="1360" y2="165" stroke="#F1F5F9" stroke-width="1"/>
+  <text x="942" y="181" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Strict _read_session_mode(): surflare | retired</text>
+  <text x="942" y="197" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Unreadable or malformed file resolves to unknown</text>
+  <text x="942" y="213" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Fails closed: blocks startup and destructive teardown</text>
+  <path d="M 408 181 L 458 181" fill="none" stroke="#2563EB" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-blue)"/>
+  <path d="M 878 181 L 928 181" fill="none" stroke="#2563EB" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-blue)"/>
+  <rect x="32" y="294" width="668" height="386" rx="12" fill="#EFF6FF" stroke="#93C5FD" stroke-width="1.5"/>
+  <rect x="44" y="304" width="183" height="22" rx="6" fill="#1D4ED8"/>
+  <text x="54" y="319" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#FFFFFF">SESSION_MODE=surflare</text>
+  <text x="686" y="319" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" fill="#2563EB">Surflare + optional Zoro</text>
+  <rect x="720" y="294" width="668" height="386" rx="12" fill="#ECFDF5" stroke="#6EE7B7" stroke-width="1.5"/>
+  <rect x="732" y="304" width="177" height="22" rx="6" fill="#047857"/>
+  <text x="742" y="319" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#FFFFFF">SESSION_MODE=retired</text>
+  <text x="1374" y="319" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" fill="#059669">Sessionless + Zoro primary</text>
+  <rect x="48" y="336" width="288" height="144" rx="8" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.2" filter="url(#cardShadow)"/>
+  <rect x="48" y="342" width="4" height="132" rx="2" fill="#2563EB"/>
+  <text x="62" y="360" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#0F172A">Startup &amp; Proxy Adoption</text>
+  <line x1="62" y1="369" x2="324" y2="369" stroke="#F1F5F9" stroke-width="1"/>
+  <text x="62" y="385" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">_cleanup_on_startup checks live proxy:</text>
+  <text x="62" y="401" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">  PID alive + :10800 + inet surflare</text>
+  <text x="62" y="417" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">  + loopback :10808 HTTPS 204 probe</text>
+  <text x="62" y="433" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Healthy proxy adopted without restart;</text>
+  <text x="62" y="449" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">else cleans zombies/IPCs (tproxy stays</text>
+  <text x="62" y="465" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">tombstoned); startup arms dns-&gt;ks</text>
+  <rect x="396" y="336" width="288" height="144" rx="8" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.2" filter="url(#cardShadow)"/>
+  <rect x="396" y="342" width="4" height="132" rx="2" fill="#0891B2"/>
+  <text x="410" y="360" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#0F172A">connect_vpn (flock)</text>
+  <line x1="410" y1="369" x2="672" y2="369" stroke="#F1F5F9" stroke-width="1"/>
+  <text x="410" y="385" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">1. Reactive auth check / refresh_auth</text>
+  <text x="410" y="401" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">2. Unarm killswitch output chain</text>
+  <text x="410" y="417" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">3. surflare connect --daemon</text>
+  <text x="410" y="433" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">4. Rearm output + cn_output</text>
+  <text x="410" y="449" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">5. Settle: 20s local -&gt; 60s ping</text>
+  <text x="410" y="465" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">6. Ensure tproxy; main loop DoH</text>
+  <rect x="48" y="518" width="288" height="144" rx="8" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.2" filter="url(#cardShadow)"/>
+  <rect x="48" y="524" width="4" height="132" rx="2" fill="#2563EB"/>
+  <text x="62" y="542" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#0F172A">HEALTH_MONITOR</text>
+  <line x1="62" y1="551" x2="324" y2="551" stroke="#F1F5F9" stroke-width="1"/>
+  <text x="62" y="567" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Loop 30s normal / 10s degraded</text>
+  <text x="62" y="583" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Layer 1 + Layer 2 (7 parallel probes)</text>
+  <text x="62" y="599" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Egress streak 3/900s + tproxy 503 &gt;= 5</text>
+  <text x="62" y="615" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">FAILBACK_THRESHOLD=3 -&gt; healthy</text>
+  <text x="62" y="631" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">FAIL_THRESHOLD=4 -&gt; RECONNECT</text>
+  <text x="62" y="647" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">SIGUSR2 toggles passive diag mode</text>
+  <rect x="396" y="518" width="288" height="144" rx="8" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.2" filter="url(#cardShadow)"/>
+  <rect x="396" y="524" width="4" height="132" rx="2" fill="#D97706"/>
+  <text x="410" y="542" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#0F172A">RECONNECT, Storm &amp; Stop</text>
+  <line x1="410" y1="551" x2="672" y2="551" stroke="#F1F5F9" stroke-width="1"/>
+  <text x="410" y="567" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Rotate log-healthy exit + transit nodes</text>
+  <text x="410" y="583" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">5 retries / &gt;3/600s / CN / relay err:</text>
+  <text x="410" y="599" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">  _tombstone_tproxy + 600s cooldown</text>
+  <text x="410" y="615" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">stop_service writes STOPPED_MARKER;</text>
+  <text x="410" y="631" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">stop / deadman run _full_teardown</text>
+  <path d="M 336 398 L 396 398" fill="none" stroke="#2563EB" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-blue)"/>
+  <path d="M 486 480 L 486.0 491.0 Q 486 499 478.0 499.0 L 200.0 499.0 Q 192 499 192.0 507.0 L 192 518" fill="none" stroke="#2563EB" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-blue)"/>
+  <rect x="305.5" y="490.0" width="65" height="18" rx="4" fill="#FFFFFF" stroke="#2563EB" stroke-width="1"/>
+  <text x="338.0" y="502.5" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2563EB">connected</text>
+  <path d="M 336 590 L 396 590" fill="none" stroke="#DC2626" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-red)"/>
+  <rect x="337.5" y="561.0" width="57" height="18" rx="4" fill="#FFFFFF" stroke="#DC2626" stroke-width="1"/>
+  <text x="366.0" y="573.5" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#DC2626">&gt;=4 fails</text>
+  <path d="M 598 518 L 598 480" fill="none" stroke="#D97706" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="5 4" marker-end="url(#arr-amber)"/>
+  <rect x="568.0" y="490.0" width="60" height="18" rx="4" fill="#FFFFFF" stroke="#D97706" stroke-width="1"/>
+  <text x="598.0" y="502.5" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#D97706">retry loop</text>
+  <rect x="736" y="336" width="288" height="144" rx="8" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.2" filter="url(#cardShadow)"/>
+  <rect x="736" y="342" width="4" height="132" rx="2" fill="#059669"/>
+  <text x="750" y="360" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#0F172A">Sessionless &amp; --retire-session</text>
+  <line x1="750" y1="369" x2="1012" y2="369" stroke="#F1F5F9" stroke-width="1"/>
+  <text x="750" y="385" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Skips surflare binary, auth &amp; connects</text>
+  <text x="750" y="401" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">--retire-session stops proxy in-mem</text>
+  <text x="750" y="417" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">under flock &amp; preserves household nft</text>
+  <text x="750" y="433" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">(set mode.conf=retired to persist)</text>
+  <rect x="1084" y="336" width="288" height="144" rx="8" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.2" filter="url(#cardShadow)"/>
+  <rect x="1084" y="342" width="4" height="132" rx="2" fill="#0891B2"/>
+  <text x="1098" y="360" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#0F172A">Substrate &amp; Fail-Closed Anchor</text>
+  <line x1="1098" y1="369" x2="1360" y2="369" stroke="#F1F5F9" stroke-width="1"/>
+  <text x="1098" y="385" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">_ensure_retired_substrate builds</text>
+  <text x="1098" y="401" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">inet surflare output (route) + pre:</text>
+  <text x="1098" y="417" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">  accept lo, 0xff, local, @cn_output</text>
+  <text x="1098" y="433" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">  router TCP -&gt; fwmark 0x2 (table 101)</text>
+  <text x="1098" y="449" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">_restore_tproxy loads surflare-retired</text>
+  <text x="1098" y="465" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">IPv4 TCP RST anchor + CN/bypass sets</text>
+  <rect x="736" y="518" width="288" height="144" rx="8" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.2" filter="url(#cardShadow)"/>
+  <rect x="736" y="524" width="4" height="132" rx="2" fill="#059669"/>
+  <text x="750" y="542" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#0F172A">Continuous Household Maint</text>
+  <line x1="750" y1="551" x2="1012" y2="551" stroke="#F1F5F9" stroke-width="1"/>
+  <text x="750" y="567" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Maintains killswitch + mirrored sets</text>
+  <text x="750" y="583" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Runs _guard_cn_domain_ranges (60s)</text>
+  <text x="750" y="599" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Runs _manage_smartdns recovery</text>
+  <text x="750" y="615" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Polls zoro-exit ensure &amp; uplink/mode</text>
+  <text x="750" y="631" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">fw4 300s check + lease bypass sync</text>
+  <rect x="1084" y="518" width="288" height="144" rx="8" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.2" filter="url(#cardShadow)"/>
+  <rect x="1084" y="524" width="4" height="132" rx="2" fill="#DC2626"/>
+  <text x="1098" y="542" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#0F172A">Safe Stop &amp; Deadman Keep</text>
+  <line x1="1098" y1="551" x2="1360" y2="551" stroke="#F1F5F9" stroke-width="1"/>
+  <text x="1098" y="567" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">stop_service(), cleanup(), deadman(),</text>
+  <text x="1098" y="583" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">and --teardown preserve household</text>
+  <text x="1098" y="599" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">nft tables (killswitch, tproxy, fw)</text>
+  <text x="1098" y="615" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">S18 bootlock never drops until</text>
+  <text x="1098" y="631" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">active killswitch replaces it</text>
+  <path d="M 1024 408 L 1084 408" fill="none" stroke="#059669" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-green)"/>
+  <path d="M 1228 480 L 1228.0 491.0 Q 1228 499 1220.0 499.0 L 888.0 499.0 Q 880 499 880.0 507.0 L 880 518" fill="none" stroke="#059669" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-green)"/>
+  <path d="M 1024 590 L 1084 590" fill="none" stroke="#059669" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-green)"/>
+  <path d="M 1080 230 L 1080.0 244.0 Q 1080 252 1072.0 252.0 L 273.0 252.0 Q 265 252 265.0 260.0 L 265 336" fill="none" stroke="#2563EB" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-blue)"/>
+  <rect x="494.5" y="243.0" width="51" height="18" rx="4" fill="#FFFFFF" stroke="#2563EB" stroke-width="1"/>
+  <text x="520.0" y="255.5" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#2563EB">surflare</text>
+  <path d="M 1220 230 L 1220.0 268.0 Q 1220 276 1212.0 276.0 L 973.0 276.0 Q 965 276 965.0 284.0 L 965 336" fill="none" stroke="#059669" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-green)"/>
+  <rect x="1069.5" y="267.0" width="45" height="18" rx="4" fill="#FFFFFF" stroke="#059669" stroke-width="1"/>
+  <text x="1092.0" y="279.5" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#059669">retired</text>
+  <rect x="32" y="706" width="1356" height="222" rx="12" fill="#FFFBEB" stroke="#FCD34D" stroke-width="1.5"/>
+  <rect x="44" y="716" width="452" height="22" rx="6" fill="#B45309"/>
+  <text x="54" y="731" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#FFFFFF">VERSIONED ATOMIC BUNDLE DEPLOYMENT &amp; DEADMAN ROLLBACK</text>
+  <text x="1374" y="731" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" fill="#D97706">scripts/surflare_deploy.sh</text>
+  <rect x="48" y="748" width="236" height="162" rx="8" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.2" filter="url(#cardShadow)"/>
+  <rect x="48" y="754" width="4" height="150" rx="2" fill="#2563EB"/>
+  <text x="62" y="772" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#0F172A">1. Local Preflight</text>
+  <line x1="62" y1="781" x2="272" y2="781" stroke="#F1F5F9" stroke-width="1"/>
+  <text x="62" y="797" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Resolves 6-file core bundle</text>
+  <text x="62" y="813" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">  or 33 files via --all</text>
+  <text x="62" y="829" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Checks bash/ash/Python AST</text>
+  <text x="62" y="845" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Verifies N100 NODE/TRANSIT</text>
+  <text x="62" y="861" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Exits on bare unbundled files</text>
+  <rect x="320" y="748" width="236" height="162" rx="8" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.2" filter="url(#cardShadow)"/>
+  <rect x="320" y="754" width="4" height="150" rx="2" fill="#0891B2"/>
+  <text x="334" y="772" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#0F172A">2. Stage &amp; Snapshot</text>
+  <line x1="334" y1="781" x2="544" y2="781" stroke="#F1F5F9" stroke-width="1"/>
+  <text x="334" y="797" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Verifies tarball SHA-256</text>
+  <text x="334" y="813" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Unpacks into staging ($STAGE):</text>
+  <text x="334" y="829" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.8" fill="#334155">  /tmp/surflare-stage-*</text>
+  <text x="334" y="845" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Snapshots previous bundle to</text>
+  <text x="334" y="861" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.8" fill="#334155">  rollback-&lt;id&gt;/prev/ + sh</text>
+  <rect x="592" y="748" width="236" height="162" rx="8" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.2" filter="url(#cardShadow)"/>
+  <rect x="592" y="754" width="4" height="150" rx="2" fill="#D97706"/>
+  <text x="606" y="772" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#0F172A">3. Deadman &amp; Atomic Flip</text>
+  <line x1="606" y1="781" x2="816" y2="781" stroke="#F1F5F9" stroke-width="1"/>
+  <text x="606" y="797" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Arms deadman + builds release:</text>
+  <text x="606" y="813" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.8" fill="#B45309">  /run/surflare_deploy.pending</text>
+  <text x="606" y="829" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.8" fill="#334155">  releases/&lt;id&gt;/.bundle-release</text>
+  <text x="606" y="845" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Flips /etc/surflare/current (mv)</text>
+  <text x="606" y="861" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Live consumers FD-pin own root</text>
+  <rect x="864" y="748" width="236" height="162" rx="8" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.2" filter="url(#cardShadow)"/>
+  <rect x="864" y="754" width="4" height="150" rx="2" fill="#059669"/>
+  <text x="878" y="772" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#0F172A">4. Verify &amp; Commit</text>
+  <line x1="878" y1="781" x2="1088" y2="781" stroke="#F1F5F9" stroke-width="1"/>
+  <text x="878" y="797" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Checks post-flip daemon PID,</text>
+  <text x="878" y="813" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">  deployed checksums + modes</text>
+  <text x="878" y="829" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Checks zoro-exit exe + sh -n</text>
+  <text x="878" y="845" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Disarms deadman &amp; marks</text>
+  <text x="878" y="861" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.8" fill="#047857">  COMMITTED</text>
+  <rect x="1136" y="748" width="236" height="162" rx="8" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.2" filter="url(#cardShadow)"/>
+  <rect x="1136" y="754" width="4" height="150" rx="2" fill="#DC2626"/>
+  <text x="1150" y="772" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#0F172A">5. Auto / Manual Rollback</text>
+  <line x1="1150" y1="781" x2="1360" y2="781" stroke="#F1F5F9" stroke-width="1"/>
+  <text x="1150" y="797" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Push fail -&gt; exit 4 (box untouched)</text>
+  <text x="1150" y="813" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">SSH drop or fail runs deadman</text>
+  <text x="1150" y="829" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">  rollback.sh -&gt; restores prev/</text>
+  <text x="1150" y="845" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Manual --rollback works after</text>
+  <text x="1150" y="861" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">  COMMITTED (exit 0/1/2/3)</text>
+  <text x="1150" y="877" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#334155">Prevents mixed generations</text>
+  <path d="M 284 829 L 320 829" fill="none" stroke="#2563EB" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-blue)"/>
+  <path d="M 556 829 L 592 829" fill="none" stroke="#2563EB" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-blue)"/>
+  <path d="M 828 829 L 864 829" fill="none" stroke="#2563EB" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-blue)"/>
+  <path d="M 1100 813 L 1136 813" fill="none" stroke="#DC2626" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr-red)"/>
+  <rect x="1103.0" y="789.0" width="30" height="18" rx="4" fill="#FFFFFF" stroke="#DC2626" stroke-width="1"/>
+  <text x="1118.0" y="801.5" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#DC2626">fail</text>
+</svg>
