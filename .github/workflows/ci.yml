@@ -175,11 +175,18 @@ jobs:
 
           # sshd will not start without its privilege separation directory, and a hosted
           # runner does not run sshd, so nothing has created it. One test starts a real
-          # sshd inside a namespace; without this the daemon exits with "Missing
-          # privilege separation directory: /run/sshd" and the test reads that as a
-          # refusal to serve. A workstation that has ever enabled sshd has the directory,
-          # which is why the test passes there and failed here.
-          sudo mkdir -p -m 0755 /run/sshd
+          # sshd inside a user namespace; without the directory the daemon exits with
+          # "Missing privilege separation directory: /run/sshd" and the test reads that as
+          # a refusal to serve.
+          #
+          # Owning it by the runner user, rather than by root, is what makes it work: in a
+          # user namespace uid 0 maps to that user, so inside the namespace the directory
+          # appears owned by root, which is what sshd insists on. Created by real root it
+          # appears owned by nobody and sshd refuses with "/run/sshd must be owned by root
+          # and not group or world-writable". A workstation that has enabled sshd has this
+          # directory already, which is why the test passes there.
+          sudo install -d -m 0755 -o "$(id -u)" -g "$(id -g)" /run/sshd
+          ls -ld /run/sshd
 
           # The shipped killswitch template matches `meta skuid chrony udp dport 123` and
           # the watchdog rewrites that name to the live NTP user, keeping `chrony` when
