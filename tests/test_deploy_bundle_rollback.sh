@@ -220,13 +220,21 @@ cat >"$STUB/ssh" <<'EOF'
 #!/usr/bin/env bash
 if [ "${1:-}" = "-n" ]; then shift; else cat >/dev/null 2>&1 || true; fi
 shift
+# The install payload now travels as a file (`sh '<path>'`) because the box refuses
+# long command lines. Resolve it so these stubs keep keying on what the payload says
+# instead of on argv text that no longer carries it.
+case "$1" in
+"sh '"*"'") _pf=$(printf '%s\n' "$1" | sed -e "s/^sh '//" -e "s/'$//") ;;
+*) _pf="" ;;
+esac
+_pf_text=$(cat "$_pf" 2>/dev/null || true)
 if [ "${STUB_DISCONNECT_ON_APPLY:-0}" -eq 1 ]; then
-	case "$1" in
+	case "$_pf_text" in
 	*"APPLY_OK:"* | *"APPLY_NO_RESTART_OK:"*)
 		# Simulate mid-swap SSH drop right after real deadman.sh is armed
 		# and 2 files have been overwritten (before swap finishes or restarts).
 		/bin/sh -c "
-$(printf '%s\n' "$1" | sed '/^swap_all()/,$d')
+$(sed '/^swap_all()/,$d' "$_pf")
 cp \"\${STAGE}/payload/usr/local/sbin/surflare_watchdog.sh\" \"\${R}/usr/local/sbin/surflare_watchdog.sh\"
 cp \"\${STAGE}/payload/usr/bin/zoro-exit\" \"\${R}/usr/bin/zoro-exit\"
 exit 255
@@ -241,9 +249,11 @@ if [ -n "${STUB_CAPTURE_VERIFY:-}" ]; then
 	esac
 fi
 if [ -n "${STUB_CAPTURE_APPLY:-}" ]; then
-	case "$1" in
+	case "$_pf_text" in
 	*"APPLY_NO_RESTART_OK:"*)
-		printf '%s\n' "$1" >"$STUB_CAPTURE_APPLY"
+		# Capture the payload itself, not the argv that runs it: the case below both
+		# reads BAK out of this text and executes it as the install script.
+		printf '%s\n' "$_pf_text" >"$STUB_CAPTURE_APPLY"
 		[ "${STUB_CAPTURE_APPLY_ONLY:-0}" -eq 1 ] && exit 254
 		;;
 	esac
@@ -256,6 +266,14 @@ cat >"$STUB/drift_ssh" <<'EOF'
 #!/usr/bin/env bash
 if [ "${1:-}" = "-n" ]; then shift; fi
 shift
+# The install payload now travels as a file (`sh '<path>'`) because the box refuses
+# long command lines. Resolve it so these stubs keep keying on what the payload says
+# instead of on argv text that no longer carries it.
+case "$1" in
+"sh '"*"'") _pf=$(printf '%s\n' "$1" | sed -e "s/^sh '//" -e "s/'$//") ;;
+*) _pf="" ;;
+esac
+_pf_text=$(cat "$_pf" 2>/dev/null || true)
 cmd="$1"
 # Re-prefix absolute router paths with REMOTE_ROOT and print router paths cleanly.
 python3 - "$RROOT" "$cmd" <<'PYEOF'
@@ -2263,7 +2281,15 @@ cat >"$_no_marker_ssh" <<'EOFM'
 #!/usr/bin/env bash
 if [ "${1:-}" = "-n" ]; then shift; fi
 shift
+# The install payload now travels as a file (`sh '<path>'`) because the box refuses
+# long command lines. Resolve it so these stubs keep keying on what the payload says
+# instead of on argv text that no longer carries it.
 case "$1" in
+"sh '"*"'") _pf=$(printf '%s\n' "$1" | sed -e "s/^sh '//" -e "s/'$//") ;;
+*) _pf="" ;;
+esac
+_pf_text=$(cat "$_pf" 2>/dev/null || true)
+case "$_pf_text" in
 	*"APPLY_OK:"* | *"APPLY_NO_RESTART_OK:"*) exit 0 ;;
 esac
 exec /bin/sh -c "$1"
@@ -2288,9 +2314,17 @@ cat >"$_apply_rbf_ssh" <<'EOFRF'
 #!/usr/bin/env bash
 if [ "${1:-}" = "-n" ]; then shift; fi
 shift
+# The install payload now travels as a file (`sh '<path>'`) because the box refuses
+# long command lines. Resolve it so these stubs keep keying on what the payload says
+# instead of on argv text that no longer carries it.
 case "$1" in
+"sh '"*"'") _pf=$(printf '%s\n' "$1" | sed -e "s/^sh '//" -e "s/'$//") ;;
+*) _pf="" ;;
+esac
+_pf_text=$(cat "$_pf" 2>/dev/null || true)
+case "$_pf_text" in
 	*"APPLY_ROLLBACK_FAILED:"*)
-		_arf_bak=$(printf '%s\n' "$1" | sed -n "s/.*BAK='\([^']*\)'.*/\1/p" | head -n1)
+		_arf_bak=$(printf '%s\n' "$_pf_text" | sed -n "s/.*BAK='\([^']*\)'.*/\1/p" | head -n1)
 		rm -f "${_arf_bak}/prev/usr/bin/zoro-exit"
 		PATH="${SWAP_FAIL_BIN}:${PATH}" /bin/sh -c "$1"
 		exit $?
@@ -2330,9 +2364,17 @@ cat >"$_apply_rst_rbf_ssh" <<'EOFRST'
 #!/usr/bin/env bash
 if [ "${1:-}" = "-n" ]; then shift; fi
 shift
+# The install payload now travels as a file (`sh '<path>'`) because the box refuses
+# long command lines. Resolve it so these stubs keep keying on what the payload says
+# instead of on argv text that no longer carries it.
 case "$1" in
+"sh '"*"'") _pf=$(printf '%s\n' "$1" | sed -e "s/^sh '//" -e "s/'$//") ;;
+*) _pf="" ;;
+esac
+_pf_text=$(cat "$_pf" 2>/dev/null || true)
+case "$_pf_text" in
 	*"APPLY_ROLLBACK_FAILED:"*)
-		_arf_bak=$(printf '%s\n' "$1" | sed -n "s/.*BAK='\([^']*\)'.*/\1/p" | head -n1)
+		_arf_bak=$(printf '%s\n' "$_pf_text" | sed -n "s/.*BAK='\([^']*\)'.*/\1/p" | head -n1)
 		rm -f "${_arf_bak}/prev/usr/bin/zoro-exit"
 		/bin/sh -c "$1"
 		exit $?
@@ -2376,6 +2418,12 @@ if [ "$_cov_ok" -eq 1 ]; then
 	ok "--rollback failure/pending modes, apply outcome branches, and rollback.sh --no-restart unpinned guard pass"
 else
 	bad "--rollback/apply/unpinned-rollback branch checks failed"
+	# The aggregate hides which branch disagreed; show each step's tail so the next
+	# reader does not have to bisect by rerunning the whole suite.
+	for _f in "$TMP"/out10r_*; do
+		printf '  --- %s (%s bytes) ---\n' "$(basename "$_f")" "$(wc -c <"$_f" 2>/dev/null || echo 0)" >&2
+		tail -n 8 "$_f" >&2 2>/dev/null || true
+	done
 fi
 
 # 10s. Deadman serialization around swap_all() and verify() (pre-lock ROLLED_BACK abort & slow-stop lock hold -> honest exit 1)
@@ -2400,7 +2448,14 @@ cat >"$_slow_stage_ssh" <<EOFSH
 #!/usr/bin/env bash
 if [ "\${1:-}" = "-n" ]; then shift; fi
 shift
+# The payload now arrives as a file; resolve it so this stub still recognises the
+# install instead of matching on argv text that no longer carries the payload.
 case "\$1" in
+"sh '"*"'") _pf=\$(printf '%s\n' "\$1" | sed -e "s/^sh '//" -e "s/'\$//") ;;
+*) _pf="" ;;
+esac
+_pf_text=\$(cat "\$_pf" 2>/dev/null || true)
+case "\$_pf_text" in
 	*"APPLY_OK:"*)
 		PATH="${_slow_stage_bin}:\${PATH}" /bin/sh -c "\$1"
 		exit \$?
