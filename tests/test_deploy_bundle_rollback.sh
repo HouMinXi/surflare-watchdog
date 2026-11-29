@@ -24,6 +24,10 @@ bad() {
 }
 
 TMP="$(mktemp -d)"
+# TMPDIR here is a symlink into /var/tmp, and readlink -f canonicalises what it
+# sees; comparing a canonical path against a symlinked one fails on strings that
+# name the same directory. Keep every derived path canonical from the start.
+TMP="$(cd "$TMP" && pwd -P)"
 RROOT="$TMP/rootbox"
 V0_REPO="$TMP/repo_v0"
 V1_REPO="$TMP/repo_v1"

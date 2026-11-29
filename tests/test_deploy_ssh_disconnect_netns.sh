@@ -57,6 +57,10 @@ fi
 
 REPO_ROOT="$(pwd)"
 TMP="$(mktemp -d)"
+# TMPDIR here is a symlink into /var/tmp, and readlink -f canonicalises what it
+# sees; comparing a canonical path against a symlinked one fails on strings that
+# name the same directory. Keep every derived path canonical from the start.
+TMP="$(cd "$TMP" && pwd -P)"
 chmod 755 "$TMP"
 cleanup() {
 	rm -rf "$TMP" 2>/dev/null || true
@@ -470,6 +474,10 @@ done
     p1.stdin.write("y\n")
     p1.stdin.flush()
     p1.stdin.close()
+    # The pipe is closed on purpose to prove the deploy does not need more input.
+    # communicate() closes stdin again when it is still set, which raises
+    # ValueError on an already-closed file, so drop the reference first.
+    p1.stdin = None
 
     reached = False
     for _ in range(80):
@@ -588,6 +596,10 @@ echo OOB_OK
     p4.stdin.write("y\n")
     p4.stdin.flush()
     p4.stdin.close()
+    # The pipe is closed on purpose to prove the deploy does not need more input.
+    # communicate() closes stdin again when it is still set, which raises
+    # ValueError on an already-closed file, so drop the reference first.
+    p4.stdin = None
     for _ in range(80):
         if (rroot / "tmp/mid_install_reached").exists():
             break

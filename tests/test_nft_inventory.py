@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -17,6 +18,25 @@ GATE = importlib.util.spec_from_file_location(
 gate = importlib.util.module_from_spec(GATE)
 GATE.loader.exec_module(gate)
 CHECKER = ROOT / 'scripts/check_nft_locked_writes.py'
+
+
+def shfmt_path():
+    """Absolute shfmt for the child processes.
+
+    The gate calls shfmt, and these tests run with a deliberately small PATH so the
+    gate cannot lean on ambient tools. A host that installs shfmt outside that PATH
+    (~/.local/bin here) would otherwise fail with "inventory unavailable", which says
+    nothing about the gate. Resolve it once, prefer an explicit SHFMT, and name what
+    is missing when there is none.
+    """
+    wanted = os.environ.get('SHFMT') or 'shfmt'
+    found = shutil.which(wanted) or shutil.which(wanted, path='/usr/local/bin:/usr/bin:/bin')
+    if found:
+        return found
+    for cand in sorted(Path.home().glob('.local/opt/shfmt-*/bin/shfmt'), reverse=True):
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    raise unittest.SkipTest('no shfmt on this host; install shfmt to run the gate tests')
 SPEC = importlib.util.spec_from_file_location('nft_inventory', CHECKER)
 assert SPEC and SPEC.loader
 MODULE = importlib.util.module_from_spec(SPEC)
@@ -250,7 +270,7 @@ class InventoryTest(unittest.TestCase):
             [str(ROOT / 'scripts' / 'check-nft-locked-writes.sh')],
             cwd=ROOT, capture_output=True, text=True,
             env={'PATH': '/usr/local/bin:/usr/bin:/bin',
-                 'SHFMT': os.environ.get('SHFMT', 'shfmt'),
+                 'SHFMT': shfmt_path(),
                  'PYTHONDONTWRITEBYTECODE': '1'}, check=False)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('OK: 113 exact nft write sites', result.stdout)
@@ -258,7 +278,7 @@ class InventoryTest(unittest.TestCase):
 
     def test_single_source_mode_selects_its_own_manifest(self):
         env = {'PATH': '/usr/local/bin:/usr/bin:/bin',
-               'SHFMT': os.environ.get('SHFMT', 'shfmt'),
+               'SHFMT': shfmt_path(),
                'PYTHONDONTWRITEBYTECODE': '1'}
         script = str(ROOT / 'scripts' / 'check-nft-locked-writes.sh')
         daemon = subprocess.run([script, 'surflare_watchdog.sh'], cwd=ROOT,
