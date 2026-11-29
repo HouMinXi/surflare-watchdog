@@ -14,6 +14,10 @@ set -euo pipefail
 N100="${N100:-root@192.168.100.1}"
 SSH_CMD="${SSH_CMD:-ssh}"
 SCP_CMD="${SCP_CMD:-scp}"
+# SCP_CMD is used quoted, so it must name one command, not "scp -O". That means the
+# copy runs in whatever protocol this scp defaults to, and OpenSSH 9 and later default
+# to SFTP, which needs an sftp server on the box (/usr/lib/sftp-server here). A box
+# without one copies nothing; point SCP_CMD at a wrapper script if that ever happens.
 DEPLOY_MODE="${DEPLOY_MODE:-rule}"
 DEPLOY_WAIT="${DEPLOY_WAIT:-30}"
 DEPLOY_CONFIRM_TIMEOUT="${DEPLOY_CONFIRM_TIMEOUT:-}"
@@ -1155,7 +1159,8 @@ _apply_remote_bundle() {
 	_rb_fail_restart=$(_rb_unlock_and_rollback_sh apply "        ")
 	echo "Installing bundle ${_release_id} (deadman=${DEPLOY_CONFIRM_TIMEOUT}s)..."
 	local _apply_rc=0
-	if "$SSH_CMD" -n "$N100" "R='$REMOTE_ROOT'; STAGE='$_remote_stage_dir'; TGZ='$_remote_stage_tgz'; BAK='$_remote_backup_dir'; REL='$_release_id'; TIMEOUT='$DEPLOY_CONFIRM_TIMEOUT'; NO_RESTART='$NO_RESTART'
+	local _install_cmd
+	_install_cmd="R='$REMOTE_ROOT'; STAGE='$_remote_stage_dir'; TGZ='$_remote_stage_tgz'; BAK='$_remote_backup_dir'; REL='$_release_id'; TIMEOUT='$DEPLOY_CONFIRM_TIMEOUT'; NO_RESTART='$NO_RESTART'
 set -u
 umask 022
 _v_locked=0
@@ -1298,13 +1303,41 @@ if [ \"\${_v_locked:-0}\" -eq 1 ]; then
     _v_locked=0
 fi
 echo \"APPLY_OK:\$REL\"
-" >"${_work}/apply.out"; then
+	"
+	# dropbear ends the session with "String too long" and runs nothing at all when
+	# the command line is over its length limit, which this install script had grown
+	# past. The script now travels as a file and the session only carries its path,
+	# so a long install cannot be silently refused.
+	#
+	# apply.out is emptied first and a failed copy is reported as its own outcome:
+	# otherwise the script reads a file that was never written (and, under `set -e`,
+	# dies at `cat` before it can say so), or a copy that failed leaves an old script
+	# on the box and the next run executes the previous version while reporting success.
+	: >"${_work}/apply.out"
+	rm -f "${_work}/remote-install.sh"
+	if ! printf '%s\n' "$_install_cmd" >"${_work}/remote-install.sh"; then
+		echo "APPLY_PUSH_FAILED:${_release_id}" >"${_work}/apply.out"
+		echo "the install script could not be written locally" >>"${_work}/apply.out"
+		_apply_rc=4
+	elif ! "$SCP_CMD" -q "${_work}/remote-install.sh" "${N100}:${_remote_stage_dir}/remote-install.sh" </dev/null 2>>"${_work}/apply.out"; then
+		# Append: the scp below writes its stderr here, and truncating would throw away
+		# the only copy of why the copy failed (auth, routing, no sftp-server).
+		echo "APPLY_PUSH_FAILED:${_release_id}" >>"${_work}/apply.out"
+		echo "the install script could not be copied to ${N100}" >>"${_work}/apply.out"
+		_apply_rc=4
+	elif "$SSH_CMD" -n "$N100" "sh '${_remote_stage_dir}/remote-install.sh'" >"${_work}/apply.out"; then
 		_apply_rc=0
 	else
 		_apply_rc=$?
 	fi
-	cat "${_work}/apply.out"
+	# `set -e` would end the script here if the file were missing, before the
+	# classification below could report what happened.
+	cat "${_work}/apply.out" 2>/dev/null || true
 
+	if [ "$_apply_rc" -eq 4 ] && grep -q "^APPLY_PUSH_FAILED:${_release_id}$" "${_work}/apply.out"; then
+		echo "NOTHING RAN: the install script never reached ${N100}, so the box is untouched (bundle=${_release_id}, backup=${_remote_backup_dir})" >&2
+		exit 4
+	fi
 	if [ "$_apply_rc" -ne 0 ]; then
 		if grep -q "^APPLY_ROLLBACK_OK:${_release_id}$" "${_work}/apply.out"; then
 			echo "ROLLBACK VERIFIED: remote install step failed; previous release restored from ${_remote_backup_dir}" >&2
@@ -1425,7 +1458,9 @@ echo \"VERIFIED_COMMITTED:\$REL\"
 }
 
 _check_box_tool() { # $1 = tool, $2 = what a mismatch means
-	local out rc=0
+	# `out` needs its own assignment: `local out rc=0` leaves `out` unset, and under
+	# `set -u` the `[ -z "$out" ]` below then aborts a deploy that succeeded.
+	local out="" rc=0
 	"$(dirname "$0")/$1" --remote "$N100" --mode "$DEPLOY_MODE" >/dev/null 2>&1 || rc=$?
 	case $rc in
 	0) ;;
