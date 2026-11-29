@@ -427,7 +427,20 @@ REMOTE_ROOT="{rroot}" "{rroot}/etc/init.d/surflare-watchdog" start
             ssh_up = True
             break
         time.sleep(0.2)
-    assert ssh_up, "OpenSSH server did not accept veth connection"
+    if not ssh_up:
+        # The message alone cannot say whether the daemon refused to start, started
+        # and never listened, or listened and lost the veth path. sshd runs with -e
+        # into td/sshd.log, so its own words belong in the failure.
+        try:
+            _dlog = (td / "sshd.log").read_text(errors="replace")[-1500:]
+        except OSError as _e:
+            _dlog = f"(sshd log unreadable: {_e})"
+        raise AssertionError(
+            "OpenSSH server did not accept veth connection\n"
+            f"  last probe rc={probe.returncode} out={probe.stdout.strip()[:300]!r} "
+            f"err={probe.stderr.strip()[:300]!r}\n"
+            f"  daemon log tail:\n{_dlog}"
+        )
 
     def sever_active_ssh_and_link():
         sp.run(["ip", "link", "set", "veth-cli", "down"], check=True)

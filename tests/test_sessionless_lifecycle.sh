@@ -46,6 +46,38 @@ bad() {
 	printf 'FAIL: %s\n' "$1"
 }
 
+# Prints the state the tproxy assertions are about, so a red run says which term
+# failed and why: the rules as nft actually reports them (interface, protocol,
+# action, comment), how many elements each CN set holds, and whether the fixture
+# files the hotplug reads were there at all.
+_dump_tproxy() {
+	printf '  NET: cause=%s\n' "$1"
+	nft list table inet sw_lan_tproxy 2>&1 | sed -n '1,40p' | sed 's/^/    /'
+	for _s in cn_direct cn6_direct; do
+		_n=unknown
+		if command -v python3 >/dev/null 2>&1; then
+			_n=$(nft -j list set inet sw_lan_tproxy "$_s" 2>/dev/null | python3 -c '
+import json, sys
+try:
+    doc = json.load(sys.stdin)
+except Exception:
+    print("unparsable")
+    raise SystemExit
+sets = [o["set"] for o in doc.get("nftables", []) if "set" in o]
+print(len(sets[0].get("elem", [])) if sets else "no-set")
+' 2>/dev/null || echo "python3-failed")
+		fi
+		printf '  NET: %s elements=%s\n' "$_s" "$_n"
+	done
+	ls -l /etc/surflare/ 2>&1 | sed -n '1,12p' | sed 's/^/    /'
+	for _f in cn_ipv4.txt cn_ipv6.txt cn_ipv4_extra.txt; do
+		if [ -f "/etc/surflare/$_f" ]; then
+			printf '  NET: %s=%s line(s) [%s]\n' "$_f" "$(wc -l </etc/surflare/$_f)" \
+				"$(head -c 120 "/etc/surflare/$_f" | tr '\n' ' ')"
+		fi
+	done
+}
+
 SC=$(mktemp -d) || exit 1
 mkdir -p /etc/surflare /etc/init.d /var/lock /run/surflare /work/bin "$SC/output"
 : >/dev/kmsg
@@ -602,6 +634,7 @@ if ! nft list chain inet sw_lan_tproxy prerouting 2>/dev/null | grep -q 'tproxy.
 	ok "hotplug handles whitespace-padded retired mode, refills cn_direct/cn6_direct, and keeps Zoro order=ok"
 else
 	bad "hotplug reload failed whitespace-padded retired check or cn_direct/cn6_direct refill"
+	_dump_tproxy "whitespace-padded retired reload"
 fi
 
 # Verify non-python3 awk/grep fallbacks keep /100-/119 IPv6 prefixes (e.g. /112), split multi-token lines, and reject /129 + malformed colon forms.
@@ -641,6 +674,7 @@ if [ "$_py_hp_rc" -eq 0 ] && [ "$_py_cn4_ok" -eq 1 ] && [ "$_py_cn6_ok" -eq 1 ] 
 	ok "python3 and non-python3 awk fallbacks in hotplug and watchdog split multi-token IPv6 lines, keep /112, and reject malformed tokens without aborting cn_direct"
 else
 	bad "IPv6 prefix fallback failed (py=$_py_hp_rc/$_py_cn4_ok/$_py_cn6_ok rc=$_nopy_rc wd=$_wd_nopy)"
+	_dump_tproxy "ipv6 prefix fallback"
 fi
 printf '2001:db8:cc::/48\n' >/etc/surflare/cn_ipv6.txt
 
@@ -656,6 +690,7 @@ if [ "$_hp_gl_rc" -eq 0 ] &&
 	ok "hotplug transforms global template directly via SURFLARE_LAN_TPROXY_NFT without :10800"
 else
 	bad "hotplug global template execution failed (rc=$_hp_gl_rc)"
+	_dump_tproxy "global template hotplug"
 fi
 
 : >"$SC/empty.nft"
