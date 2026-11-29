@@ -173,6 +173,14 @@ jobs:
             test -x "/usr/bin/$_t" || { echo "/usr/bin/$_t is not runnable" >&2; exit 1; }
           done
 
+          # sshd will not start without its privilege separation directory, and a hosted
+          # runner does not run sshd, so nothing has created it. One test starts a real
+          # sshd inside a namespace; without this the daemon exits with "Missing
+          # privilege separation directory: /run/sshd" and the test reads that as a
+          # refusal to serve. A workstation that has ever enabled sshd has the directory,
+          # which is why the test passes there and failed here.
+          sudo mkdir -p -m 0755 /run/sshd
+
           # The shipped killswitch template matches `meta skuid chrony udp dport 123` and
           # the watchdog rewrites that name to the live NTP user, keeping `chrony` when
           # the account exists and falling back to root when it does not. The legacy
