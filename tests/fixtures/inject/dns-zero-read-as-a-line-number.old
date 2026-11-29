@@ -1,0 +1,1 @@
+			{ [ "$dns_idx" -eq 0 ] || [ "$dns_idx" -gt "$first_idx" ]; } &&

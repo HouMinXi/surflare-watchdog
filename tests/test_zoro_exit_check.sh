@@ -41,9 +41,11 @@ IPDIR="$TMP/ip"
 mkdir -p "$BIN" "$IPDIR"
 MUT="$TMP/mutations.log"
 CURL_LOG="$TMP/curl.log"
+DNS_LOG="$TMP/dns.log"
 SERVICE_LOG="$TMP/service.log"
 : >"$MUT"
 : >"$CURL_LOG"
+: >"$DNS_LOG"
 : >"$SERVICE_LOG"
 
 cat >"$BIN/logger" <<'EOF'
@@ -97,7 +99,12 @@ case "$1 $2" in
 	sw_lan_tproxy) printf 'chain prerouting {\n' ;;
 	surflare) printf 'chain prerouting {\n'
 		[ "${FAKE_ABSENT_SF_OUTPUT:-0}" = 1 ] || printf 'chain output {\n' ;;
-	killswitch) printf 'chain output {\n' ;;
+	killswitch)
+		if [ "${FAKE_KS_EMPTY:-0}" -ne 1 ]; then
+			[ "${FAKE_KS_PARTIAL:-}" = "out" ] || printf 'chain forward {\nreject\n}\n'
+			[ "${FAKE_KS_PARTIAL:-}" = "fwd" ] || printf 'chain output {\nreject\n}\n'
+		fi
+		;;
 	*) exit 1 ;;
 	esac
 	exit 0
@@ -151,19 +158,18 @@ case "$1 $2" in
 	line=$(printf '%s' "$*" | sed 's/\( \|^\)iifname \([^ ]*\)/\1iifname "\2"/; s/ comment \([^ ]*\)$/ comment "\1"/')
 	_next=$(awk '/# handle [0-9]+/ {if ($NF > n) n=$NF} END {print n+1}' "$_file")
 	if [ "$_cmd" = "insert rule" ] && [ -n "$_pos" ]; then
-		ln=$(grep -n "# handle ${_pos}\$" "$_file" | head -1 | cut -d: -f1)
+		ln=$(awk -v h="$_pos" '
+			BEGIN { start = 1 }
+			$0 ~ ("# handle " h "$") { print start; found = 1; exit }
+			/# handle [0-9]+$/ { start = NR + 1 }
+		' "$_file")
 		# Real nft refuses an insert at a handle that is not there; the fake
 		# used to prepend instead, which hid a rebuild anchored on a rule it
-		# had just deleted.
+		# had just deleted. For multi-line rules, insert before the rule start.
 		[ -n "$ln" ] || exit 1
-		if [ -n "$ln" ]; then
-			head -n "$((ln - 1))" "$_file" > "$_file.new"
-			printf '%s # handle %s\n' "$line" "$_next" >> "$_file.new"
-			tail -n "+$ln" "$_file" >> "$_file.new"
-		else
-			printf '%s # handle %s\n' "$line" "$_next" > "$_file.new"
-			cat "$_file" >> "$_file.new"
-		fi
+		head -n "$((ln - 1))" "$_file" > "$_file.new"
+		printf '%s # handle %s\n' "$line" "$_next" >> "$_file.new"
+		tail -n "+$ln" "$_file" >> "$_file.new"
 	elif [ "$_cmd" = "insert rule" ]; then
 		printf '%s # handle %s\n' "$line" "$_next" > "$_file.new"
 		cat "$_file" >> "$_file.new"
@@ -253,7 +259,12 @@ EOF
 
 cat >"$BIN/dnspy" <<'EOF'
 #!/bin/sh
+printf 'called
+' >>"${FAKE_DNS_LOG:?}"
 cat > /dev/null
+# Stand in for an interpreter that reaches the send: without this marker the
+# CLI cannot tell a timeout from an interpreter that died before sending.
+[ -z "${DNS_PROBE_SENT:-}" ] || printf 'sent' >"$DNS_PROBE_SENT"
 exit "${FAKE_DNS_RC:-0}"
 EOF
 
@@ -273,10 +284,10 @@ chmod 755 "$BIN"/*
 export ZORO_TEST_MODE=1
 export ZORO_NFT="$BIN/nft" ZORO_IP="$BIN/ip" ZORO_SS="$BIN/ss"
 export ZORO_CURL="$BIN/curl" ZORO_LOGGER="$BIN/logger"
-export ZORO_SERVICE="$BIN/service" ZORO_DNSPY="$BIN/dnspy" ZORO_PROBE_URL="https://probe.invalid/generate_204" ZORO_STATE_FILE="$TMP/requested" ZORO_CONFIG="$TMP/xray.json" ZORO_LOCK_FILE="$TMP/lock"
+export ZORO_SERVICE="$BIN/service" ZORO_DNSPY="$BIN/dnspy" ZORO_PROBE_URL="https://probe.invalid/generate_204" ZORO_STATE_FILE="$TMP/requested" ZORO_CONFIG="$TMP/xray.json" ZORO_LOCK_FILE="$TMP/lock" ZORO_MODE_CONF="$TMP/mode.conf"
 export FAKE_NFT_STATE="$STATE" FAKE_IPDIR="$IPDIR" FAKE_LISTEN_FLAG="$TMP/listening"
 export FAKE_SF_PRE_STATE="$TMP/sf_pre.state" FAKE_SF_OUT_STATE="$TMP/sf_out.state" FAKE_KS_OUT_STATE="$TMP/ks_out.state"
-export FAKE_MUTATION_LOG="$MUT" FAKE_CURL_LOG="$CURL_LOG" FAKE_SERVICE_LOG="$SERVICE_LOG"
+export FAKE_MUTATION_LOG="$MUT" FAKE_CURL_LOG="$CURL_LOG" FAKE_DNS_LOG="$DNS_LOG" FAKE_SERVICE_LOG="$SERVICE_LOG"
 export FAKE_INSERT_LOG="$TMP/insert.log"
 
 hold_lock() { # background: hold the lock until killed
@@ -357,7 +368,7 @@ else
 fi
 
 reset_state() {
-	rm -f "$TMP/requested"
+	rm -f "$TMP/requested" "$TMP/mode.conf"
 	: >"$FAKE_SF_PRE_STATE"
 	printf '%s\n' \
 		'oifname "lo" tcp dport 10800 counter drop comment "watchdog-tproxy-self-dial" # handle 2' \
@@ -377,6 +388,7 @@ reset_state() {
 	rm -f "$IPDIR/rule" "$IPDIR/route"
 	: >"$MUT"
 	: >"$CURL_LOG"
+	: >"$DNS_LOG"
 	: >"$SERVICE_LOG"
 	: >"$FAKE_INSERT_LOG"
 }
@@ -1674,5 +1686,1116 @@ rc=$?
 	ok 'off reports a service that would not stop' ||
 	bad "off hid a failed service stop [rc=$rc out=$out]"
 
+# The watchdog's local-destination accept can sit above these marks by design: it
+# only takes traffic addressed to this router, which never reaches an upstream
+# resolver.  Reading it as a competitor would report a healthy DNS exit as
+# preempted and invite a "fix" that puts the router's own queries back on the
+# proxied path.  The rule below carries a port on purpose: the exemption has to
+# hold for any local-destination rule, not only for the spelling shipped today.
+reset_state
+add_zoro
+add_dns
+{
+	printf 'fib daddr type local udp dport 53 accept comment "watchdog-dns-local-bypass" # handle 90\n'
+	cat "$FAKE_SF_OUT_STATE"
+} >"$FAKE_SF_OUT_STATE.new"
+mv "$FAKE_SF_OUT_STATE.new" "$FAKE_SF_OUT_STATE"
+out=$(run check)
+# Only the DNS verdict is asserted: this state carries no policy route and no
+# probe target, so the command's own exit status is about those, not about DNS.
+has "$out" 'dns=ok' &&
+	ok "a local-destination accept above the marks is not a competitor" ||
+	bad "the local-destination accept was read as a competitor [out=$(printf '%s' "$out" | tr '\n' ' ')]"
+
+# The same consumer path must still reject each explicit external competitor.
+for competitor in 'udp dport 53 accept' 'tcp dport @dns_ports accept'; do
+	reset_state
+	add_zoro
+	add_dns
+	{
+		printf '%s # handle 91\n' "$competitor"
+		cat "$FAKE_SF_OUT_STATE"
+	} >"$FAKE_SF_OUT_STATE.new"
+	mv "$FAKE_SF_OUT_STATE.new" "$FAKE_SF_OUT_STATE"
+	out=$(run check)
+	has "$out" 'dns=misplaced' &&
+		ok "a rule that does take DNS above the marks is still a competitor" ||
+		bad "the reader stopped seeing a real competitor [rule=$competitor out=$(printf '%s' "$out" | tr '\n' ' ')]"
+done
+
+# The shipped spelling names no port and no mark, so the reader would ignore it
+# even without its exemption; this arm pins that, so the exemption cannot be
+# "cleaned up" later on the strength of the ported arm alone.
+reset_state
+add_zoro
+add_dns
+{
+	printf 'fib daddr type local accept comment "watchdog-dns-local-bypass" # handle 93\n'
+	cat "$FAKE_SF_OUT_STATE"
+} >"$FAKE_SF_OUT_STATE.new"
+mv "$FAKE_SF_OUT_STATE.new" "$FAKE_SF_OUT_STATE"
+out=$(run check)
+has "$out" 'dns=ok' &&
+	ok "the shipped portless accept above the marks is not a competitor" ||
+	bad "the shipped accept was read as a competitor [out=$(printf '%s' "$out" | tr '\n' ' ')]"
+
+# The reader's literal and the writer's selector are two copies of one string.  If
+# they drift apart the reader stops recognising the rule it exists to exempt, and
+# nothing else in either file would notice.
+grep -q 'fib daddr type local accept' "$ROOT/surflare_watchdog.sh" &&
+	grep -q 'line ~ /fib daddr type local/' "$ROOT/router/zoro-exit" &&
+	ok "the reader and the writer name the same selector" ||
+	bad "the reader and the writer no longer name the same selector"
+
+# A competitor whose *comment* mentions the watchdog's exemption is still a
+# competitor: the reader has to strip the comment before it tests anything, or a
+# comment can hide a rule that really does take DNS.
+reset_state
+add_zoro
+add_dns
+{
+	printf 'udp dport 53 accept comment "see the fib daddr type local accept" # handle 92\n'
+	cat "$FAKE_SF_OUT_STATE"
+} >"$FAKE_SF_OUT_STATE.new"
+mv "$FAKE_SF_OUT_STATE.new" "$FAKE_SF_OUT_STATE"
+out=$(run check)
+has "$out" 'dns=misplaced' &&
+	ok "a comment mentioning the exemption does not hide a competitor" ||
+	bad "a comment hid a competitor [out=$(printf '%s' "$out" | tr '\n' ' ')]"
+reset_state
+add_zoro
+add_dns
+
+# A comment is only a namespace hint. Extra selectors make a different rule,
+# so neither explicit off nor background cleanup may claim its handle.
+for action in off ensure; do
+	reset_state
+	add_zoro
+	add_dns
+	: >"$IPDIR/rule"
+	: >"$IPDIR/route"
+	printf 'off\n' >"$TMP/requested"
+	foreign='ip saddr 192.0.2.9 meta nfproto ipv4 udp dport 53 meta mark set 0x00000002 accept comment "zoro-exit" # handle 99'
+	other_port='meta nfproto ipv4 udp dport 5353 meta mark set 0x00000002 accept comment "zoro-exit" # handle 97'
+	other_mark='meta nfproto ipv4 udp dport 53 meta mark set 0x00000007 accept comment "zoro-exit" # handle 96'
+	printf '%s\n' "$foreign" "$other_port" "$other_mark" >>"$FAKE_SF_OUT_STATE"
+	out=$(run "$action" 2>&1)
+	rc=$?
+	if [ "$rc" -eq 0 ] && grep -qxF "$foreign" "$FAKE_SF_OUT_STATE" &&
+		grep -qxF "$other_port" "$FAKE_SF_OUT_STATE" && grep -qxF "$other_mark" "$FAKE_SF_OUT_STATE" &&
+		[ "$(grep -c 'comment "zoro-exit"' "$FAKE_SF_OUT_STATE")" -eq 3 ] &&
+		! grep -q -E 'handle (99|97|96)$' "$MUT" &&
+		[ ! -f "$IPDIR/rule" ] && [ ! -f "$IPDIR/route" ]; then
+		ok "$action preserves a same-comment restricted DNS rule"
+	else
+		bad "$action claimed a foreign DNS handle [rc=$rc]"
+	fi
+done
+
+# Preserving a foreign tagged rule and claiming a clean removal are different
+# claims. An off that leaves one behind has to say how many.
+reset_state
+add_zoro
+add_dns
+: >"$IPDIR/rule"
+: >"$IPDIR/route"
+printf 'off\n' >"$TMP/requested"
+foreign='ip saddr 192.0.2.9 meta nfproto ipv4 udp dport 53 meta mark set 0x00000002 accept comment "zoro-exit" # handle 99'
+printf '%s\n' "$foreign" >>"$FAKE_SF_OUT_STATE"
+out=$(run off 2>&1)
+rc=$?
+if [ "$rc" -eq 0 ] && has "$out" 'preserved_tagged_rules=1' &&
+	grep -qxF "$foreign" "$FAKE_SF_OUT_STATE"; then
+	ok 'off reports the tagged rule it did not own instead of claiming a clean removal'
+else
+	bad "off did not report the preserved tagged rule [rc=$rc out=$out]"
+fi
+
+reset_state
+add_zoro
+add_dns
+: >"$IPDIR/rule"
+: >"$IPDIR/route"
+printf 'on\n' >"$TMP/requested"
+foreign='ip saddr 192.0.2.9 meta nfproto ipv4 udp dport 53 meta mark set 0x00000002 accept comment "zoro-exit" # handle 99'
+printf '%s\n' "$foreign" >>"$FAKE_SF_OUT_STATE"
+{
+	printf 'udp dport 53 meta mark set 0x00000001 accept # handle 98\n'
+	cat "$FAKE_SF_OUT_STATE"
+} >"$FAKE_SF_OUT_STATE.new"
+mv "$FAKE_SF_OUT_STATE.new" "$FAKE_SF_OUT_STATE"
+out=$(run ensure 2>&1)
+rc=$?
+if [ "$rc" -eq 0 ] && grep -qxF "$foreign" "$FAKE_SF_OUT_STATE" &&
+	! grep -q 'handle 99$' "$MUT" && has "$out" 'health=repaired'; then
+	ok 'DNS reorder preserves a same-comment restricted rule'
+else
+	bad "DNS reorder claimed a foreign DNS handle [rc=$rc]"
+fi
+
+reset_state
+add_zoro
+add_dns
+: >"$IPDIR/rule"
+: >"$IPDIR/route"
+# Same DNS namespace tag, but a restricted selector cannot stand in for the
+# unrestricted pair that the CLI itself installs.
+while IFS= read -r line; do
+	case "$line" in
+	*'udp dport 53'*) printf 'ip saddr 192.0.2.9 %s\n' "$line" ;;
+	*) printf '%s\n' "$line" ;;
+	esac
+done <"$FAKE_SF_OUT_STATE" >"$FAKE_SF_OUT_STATE.new"
+mv "$FAKE_SF_OUT_STATE.new" "$FAKE_SF_OUT_STATE"
+out=$(run check)
+rc=$?
+if [ "$rc" -eq 1 ] && has "$out" 'dns=missing'; then
+	ok 'a restricted same-comment DNS selector cannot certify health'
+else
+	bad "restricted DNS selector certified healthy [rc=$rc out=$out]"
+fi
+
+reset_state
+add_zoro
+add_dns
+: >"$IPDIR/rule"
+: >"$IPDIR/route"
+printf 'on\n' >"$TMP/requested"
+foreign='ip saddr 192.0.2.9 meta nfproto ipv4 udp dport 53 meta mark set 0x00000002 accept comment "zoro-exit" # handle 99'
+{
+	printf '%s\n' "$foreign"
+	cat "$FAKE_SF_OUT_STATE"
+} >"$FAKE_SF_OUT_STATE.new"
+mv "$FAKE_SF_OUT_STATE.new" "$FAKE_SF_OUT_STATE"
+out=$(run ensure 2>&1)
+rc=$?
+if [ "$rc" -eq 0 ] && grep -qxF "$foreign" "$FAKE_SF_OUT_STATE" &&
+	! grep -q 'handle 99$' "$MUT" && has "$out" 'reason=misplaced' &&
+	[ "$(head -1 "$FAKE_SF_OUT_STATE")" != "$foreign" ]; then
+	ok 'same-comment foreign DNS preemption is repaired without deletion'
+else
+	bad "same-comment foreign DNS preemption was hidden [rc=$rc out=$out]"
+fi
+
+# Real nft renders counter values between the match and verdict. Keep both
+# health and deletion pinned to the same complete-body ownership predicate.
+reset_state
+add_zoro
+add_dns
+: >"$IPDIR/rule"
+: >"$IPDIR/route"
+for state in "$FAKE_SF_OUT_STATE" "$FAKE_SF_PRE_STATE" "$FAKE_KS_OUT_STATE"; do
+	sed 's/ accept comment/ counter packets 3 bytes 186 accept comment/' "$state" >"$state.new"
+	mv "$state.new" "$state"
+done
+out=$(run check)
+rc=$?
+if [ "$rc" -eq 0 ] && has "$out" 'dns=ok'; then
+	ok 'counter-rendered complete DNS rules certify health'
+else
+	bad "counter-rendered owned DNS rules lost health [rc=$rc out=$out]"
+fi
+out=$(run off 2>&1)
+rc=$?
+if [ "$rc" -eq 0 ] && ! grep -q 'comment "zoro-exit"' "$FAKE_SF_OUT_STATE" &&
+	! grep -q 'comment "zoro-exit"' "$FAKE_SF_PRE_STATE" &&
+	! grep -q 'comment "zoro-exit"' "$FAKE_KS_OUT_STATE"; then
+	ok 'off deletes the complete counter-rendered owned DNS rules'
+else
+	bad "counter-rendered owned DNS rules survived off [rc=$rc out=$out]"
+fi
+
+reset_state
+add_zoro
+add_dns
+: >"$IPDIR/rule"
+: >"$IPDIR/route"
+printf 'on\n' >"$TMP/requested"
+sed 's/dport 53 meta mark/dport 53 counter packets 3 bytes 186 meta mark/' "$FAKE_SF_OUT_STATE" >"$FAKE_SF_OUT_STATE.new"
+{
+	printf 'udp dport 53 meta mark set 0x00000001 accept # handle 98\n'
+	cat "$FAKE_SF_OUT_STATE.new"
+} >"$FAKE_SF_OUT_STATE"
+out=$(run ensure 2>&1)
+rc=$?
+if [ "$rc" -eq 0 ] && has "$out" 'health=repaired' &&
+	[ "$(grep -c 'comment "zoro-exit"' "$FAKE_SF_OUT_STATE")" -eq 2 ] &&
+	! grep -q 'handle 3[34]$' "$FAKE_SF_OUT_STATE"; then
+	ok 'DNS reorder removes its captured counter-rendered pair'
+else
+	bad "DNS reorder retained a counter-rendered duplicate [rc=$rc out=$out]"
+fi
+
+reset_state
+add_zoro
+add_dns
+: >"$IPDIR/rule"
+: >"$IPDIR/route"
+sed 's/meta nfproto ipv4 udp dport 53/meta nfproto ipv4 ct state established udp dport 53/' "$FAKE_SF_OUT_STATE" >"$FAKE_SF_OUT_STATE.new"
+mv "$FAKE_SF_OUT_STATE.new" "$FAKE_SF_OUT_STATE"
+out=$(run check)
+rc=$?
+if [ "$rc" -eq 1 ] && has "$out" 'dns=missing'; then
+	ok 'an established-only tagged DNS body cannot certify health'
+else
+	bad "established-only tagged DNS body certified health [rc=$rc out=$out]"
+fi
+
+reset_state
+add_zoro
+add_dns
+: >"$IPDIR/rule"
+: >"$IPDIR/route"
+foreign='meta mark 0x00000007 accept comment "zoro-exit dport 53 meta mark set mirror" # handle 95'
+{
+	printf '%s\n' "$foreign"
+	cat "$FAKE_SF_OUT_STATE"
+} >"$FAKE_SF_OUT_STATE.new"
+mv "$FAKE_SF_OUT_STATE.new" "$FAKE_SF_OUT_STATE"
+out=$(run check)
+rc=$?
+if [ "$rc" -eq 0 ] && has "$out" 'dns=ok' && [ ! -s "$MUT" ]; then
+	ok 'DNS words inside a foreign comment do not preempt the owned pair'
+else
+	bad "foreign comment text changed DNS health [rc=$rc out=$out]"
+fi
+
+dns_scope_matches() {
+	output=$1
+	outcome=$2
+	printf '%s\n' "$output" | grep -xE 'probe_dns(_scope|_egress)?=|dns_lan=' >/dev/null 2>&1 && return 1
+	[ "$(printf '%s\n' "$output" | grep -c '^probe_dns_scope=router-external-ipv4-udp$')" -eq 1 ] &&
+		[ "$(printf '%s\n' "$output" | grep -c '^probe_dns_target=1\.1\.1\.1$')" -eq 1 ] &&
+		[ "$(printf '%s\n' "$output" | grep -c "^probe_dns=$outcome$")" -eq 1 ] &&
+		[ "$(printf '%s\n' "$output" | grep -c '^probe_dns_egress=unverified$')" -eq 1 ] &&
+		[ "$(printf '%s\n' "$output" | grep -c '^dns_lan=not-checked$')" -eq 1 ]
+}
+
+reset_state
+add_zoro
+add_dns
+: >"$IPDIR/rule"
+: >"$IPDIR/route"
+exception='ip daddr 1.1.1.1 udp dport 53 meta mark set 0x00000001 accept # handle 90'
+{
+	printf '%s\n' "$exception"
+	cat "$FAKE_SF_OUT_STATE"
+} >"$FAKE_SF_OUT_STATE.new"
+mv "$FAKE_SF_OUT_STATE.new" "$FAKE_SF_OUT_STATE"
+before=$(cat "$FAKE_SF_OUT_STATE")
+out=$(run check)
+rc=$?
+if [ "$rc" -eq 0 ] && has "$out" 'probe=ok' && has "$out" 'dns=ok' &&
+	dns_scope_matches "$out" ok && [ "$(wc -l <"$DNS_LOG")" -eq 1 ] &&
+	[ "$before" = "$(cat "$FAKE_SF_OUT_STATE")" ] && [ ! -s "$MUT" ]; then
+	ok 'scoped DNS reply is reported without claiming Zoro egress or moving exemptions'
+else
+	bad "scoped DNS reply has an unqualified path verdict [rc=$rc out=$out]"
+fi
+
+for scenario in off unknown unreadable lost missing-route listener http dns-fail status; do
+	reset_state
+	case "$scenario" in
+	off)
+		expected_rc=0
+		result=skipped
+		;;
+	unknown)
+		printf 'invalid\n' >"$TMP/requested"
+		expected_rc=3
+		result=skipped
+		;;
+	*)
+		add_zoro
+		add_dns
+		: >"$IPDIR/rule"
+		: >"$IPDIR/route"
+		expected_rc=1
+		result=skipped
+		;;
+	esac
+	case "$scenario" in
+	unreadable)
+		out=$(FAKE_NFT_TABLE_RC=1 run check)
+		rc=$?
+		expected_rc=3
+		;;
+	lost)
+		sed '/comment "zoro-exit"/d' "$STATE" >"$STATE.new"
+		mv "$STATE.new" "$STATE"
+		printf 'on\n' >"$TMP/requested"
+		out=$(run check)
+		rc=$?
+		;;
+	missing-route)
+		rm -f "$IPDIR/route"
+		out=$(run check)
+		rc=$?
+		;;
+	listener)
+		out=$(FAKE_LISTEN=none run check)
+		rc=$?
+		;;
+	http)
+		out=$(FAKE_HTTP=503 run check)
+		rc=$?
+		;;
+	dns-fail)
+		out=$(FAKE_DNS_RC=1 run check)
+		rc=$?
+		result=fail
+		;;
+	status)
+		out=$(run status)
+		rc=$?
+		expected_rc=0
+		;;
+	*)
+		out=$(run check)
+		rc=$?
+		;;
+	esac
+	if [ "$result" = fail ]; then
+		dns_calls_ok=$([ "$(wc -l <"$DNS_LOG")" -eq 1 ] && echo yes || echo no)
+	else
+		dns_calls_ok=$([ ! -s "$DNS_LOG" ] && echo yes || echo no)
+	fi
+	if [ "$rc" -eq "$expected_rc" ] && dns_scope_matches "$out" "$result" &&
+		[ ! -s "$MUT" ] && [ "$dns_calls_ok" = yes ]; then
+		ok "DNS scope result agrees with $scenario execution"
+	else
+		bad "DNS scope missing or claims unexecuted work for $scenario [rc=$rc out=$out]"
+	fi
+done
+
+# The reported target has to be the address the probe body actually sends to.
+body_addr=$(sed -n 's/.*os\.environ\.get("DNS_PROBE_ADDR") or "\([0-9.]*\)".*/\1/p' "$SCRIPT" | head -1)
+const_addr=$(sed -n 's/^DNS_PROBE_ADDR=\([0-9.]*\)$/\1/p' "$SCRIPT" | head -1)
+reset_state
+add_zoro
+add_dns
+: >"$IPDIR/rule"
+: >"$IPDIR/route"
+out=$(run check)
+rc=$?
+if [ "$rc" -eq 0 ] && [ "$body_addr" = "$const_addr" ] && [ -n "$const_addr" ] &&
+	has "$out" "probe_dns_target=$const_addr"; then
+	ok 'the reported probe target is the address the body sends to'
+else
+	bad "probe target and body disagree [rc=$rc body=$body_addr const=$const_addr out=$out]"
+fi
+
+# An interpreter that cannot run is a probe that never ran, not a failed probe.
+reset_state
+add_zoro
+add_dns
+: >"$IPDIR/rule"
+: >"$IPDIR/route"
+before_calls=$(wc -l <"$DNS_LOG")
+# An interpreter that starts and dies before sending never made a query, so the
+# block must not report a failed one.
+printf '%s\n' '#!/bin/sh' 'exit 1' >"$BIN/dnspy-dies"
+chmod +x "$BIN/dnspy-dies"
+out=$(ZORO_DNSPY="$BIN/dnspy-dies" run check 2>&1)
+rc=$?
+if has "$out" 'probe_dns=skipped' && has "$out" 'probe_dns_reason=probe-error'; then
+	ok 'an interpreter that dies before sending is not reported as a failed probe'
+else
+	bad "a dead interpreter was reported as a verdict [rc=$rc out=$out]"
+fi
+
+# A chatty interpreter must not be able to write into the key=value block.
+printf '%s\n' '#!/bin/sh' 'echo "probe_dns=ok"' 'exit 1' >"$BIN/dnspy-chatty"
+chmod +x "$BIN/dnspy-chatty"
+out=$(ZORO_DNSPY="$BIN/dnspy-chatty" run check 2>&1)
+if [ "$(printf '%s\n' "$out" | grep -c '^probe_dns=')" -eq 1 ]; then
+	ok 'a chatty interpreter cannot add a second verdict line'
+else
+	bad "the interpreter wrote into the observation block [$(printf '%s\n' "$out" | grep '^probe_dns=')]"
+fi
+
+out=$(ZORO_DNSPY=/nonexistent/python3 run check)
+rc=$?
+after_calls=$(wc -l <"$DNS_LOG")
+if [ "$rc" -eq 1 ] && has "$out" 'probe=fail' && dns_scope_matches "$out" skipped &&
+	has "$out" 'probe_dns_reason=interpreter-unavailable' &&
+	[ "$before_calls" -eq "$after_calls" ]; then
+	ok 'an unstartable probe reports skipped with a reason, not a failed probe'
+else
+	bad "an unstartable probe was reported as a probe that ran [rc=$rc calls=$before_calls/$after_calls out=$out]"
+fi
+
+# A probe that starts and then breaks is neither healthy nor a DNS verdict, and
+# it must not be labelled as an interpreter that could not run.
+reset_state
+add_zoro
+add_dns
+: >"$IPDIR/rule"
+: >"$IPDIR/route"
+before_calls=$(wc -l <"$DNS_LOG")
+out=$(FAKE_DNS_RC=3 run check)
+rc=$?
+after_calls=$(wc -l <"$DNS_LOG")
+if [ "$rc" -eq 1 ] && has "$out" 'probe=fail' && dns_scope_matches "$out" skipped &&
+	has "$out" 'probe_dns_reason=probe-error' &&
+	[ "$((after_calls - before_calls))" -eq 1 ]; then
+	ok 'a probe that broke after starting reports skipped with probe-error'
+else
+	bad "a broken probe was mislabelled [rc=$rc calls=$before_calls/$after_calls out=$out]"
+fi
+
+# A log statement is a diagnostic, not a different rule. The CLI must
+# still own its own DNS rule and must not install a second one beside it.
+reset_state
+add_zoro
+add_dns
+: >"$IPDIR/rule"
+: >"$IPDIR/route"
+printf 'on\n' >"$TMP/requested"
+sed -i 's/meta mark set 0x00000002 accept comment "zoro-exit" # handle 33/meta mark set 0x00000002 log prefix "zdns" accept comment "zoro-exit" # handle 33/' "$FAKE_SF_OUT_STATE"
+before_lines=$(grep -c . "$FAKE_SF_OUT_STATE")
+out=$(run check)
+rc=$?
+after_check=$(grep -c . "$FAKE_SF_OUT_STATE")
+out2=$(run ensure)
+rc2=$?
+after_ensure=$(grep -c . "$FAKE_SF_OUT_STATE")
+if [ "$rc" -eq 0 ] && has "$out" 'dns=ok' && [ "$rc2" -eq 0 ] &&
+	[ "$before_lines" -eq "$after_check" ] && [ "$before_lines" -eq "$after_ensure" ]; then
+	ok 'a logged own DNS rule stays owned and is not duplicated'
+else
+	bad "a logged own DNS rule was disowned or duplicated [rc=$rc/$rc2 lines=$before_lines/$after_check/$after_ensure out=$out]"
+fi
+
+# status must report a preserved tagged rule too: the count is only known after
+# the chains are read, and printing it before that made the line unreachable.
+reset_state
+add_zoro
+add_dns
+: >"$IPDIR/rule"
+: >"$IPDIR/route"
+printf 'off\n' >"$TMP/requested"
+status_foreign='ip saddr 192.0.2.9 meta nfproto ipv4 udp dport 53 meta mark set 0x00000002 accept comment "zoro-exit" # handle 99'
+printf '%s\n' "$status_foreign" >>"$FAKE_SF_OUT_STATE"
+out=$(run status 2>&1)
+rc=$?
+out_check=$(run check 2>&1)
+rc_check=$?
+if [ "$rc" -eq 0 ] && has "$out" 'preserved_tagged_rules=1' &&
+	[ "$rc_check" -eq 0 ] && has "$out_check" 'preserved_tagged_rules=1'; then
+	ok 'status and check report the preserved tagged rule'
+else
+	bad "status or check did not report the preserved tagged rule [rc=$rc/$rc_check out=$out check=$out_check]"
+fi
+
+# quota changes what a rule matches, so a quota-decorated rule is neither the
+# installed rule nor a foreign one: it must not be certified healthy.
+reset_state
+add_zoro
+add_dns
+: >"$IPDIR/rule"
+: >"$IPDIR/route"
+printf 'on\n' >"$TMP/requested"
+sed 's|udp dport 53 meta mark set 0x00000002 accept|udp dport 53 quota over 1 mbytes meta mark set 0x00000002 accept|' \
+	"$FAKE_SF_OUT_STATE" >"$FAKE_SF_OUT_STATE.new"
+mv "$FAKE_SF_OUT_STATE.new" "$FAKE_SF_OUT_STATE"
+out=$(run check 2>&1)
+rc=$?
+if [ "$rc" -ne 0 ] && ! has "$out" 'dns=ok'; then
+	ok 'a quota on the DNS rule is not certified healthy'
+else
+	bad "a quota on the DNS rule was certified healthy [rc=$rc out=$out]"
+fi
+
+# Every unowned rule in surflare output (tagged or untagged) is scanned here: a
+# bare verdict rule with no selector preempts the DNS pair, whereas an explicit
+# selector rule does not.
+reset_state
+add_zoro
+add_dns
+: >"$IPDIR/rule"
+: >"$IPDIR/route"
+printf 'on\n' >"$TMP/requested"
+{
+	printf '%s\n' 'meta l4proto udp accept comment "zoro-exit" # handle 88'
+	cat "$FAKE_SF_OUT_STATE"
+} >"$FAKE_SF_OUT_STATE.new"
+mv "$FAKE_SF_OUT_STATE.new" "$FAKE_SF_OUT_STATE"
+out=$(run check 2>&1)
+rc=$?
+if [ "$rc" -ne 0 ] && has "$out" 'dns=misplaced'; then
+	ok 'a bare verdict rule ahead of the pair is read as a preemptor'
+else
+	bad "a bare verdict rule was not read as a preemptor [rc=$rc out=$out]"
+fi
+
+# The classifier chain is the one this CLI manages, so a tagged rule there is a
+# managed slot: "off" removes it rather than reporting it as preserved. The
+# shared chains keep the opposite rule, covered above.
+reset_state
+add_zoro
+add_dns
+: >"$IPDIR/rule"
+: >"$IPDIR/route"
+printf 'off\n' >"$TMP/requested"
+classifier_lookalike='iifname "br-lan" meta nfproto ipv4 meta l4proto tcp ct state established tproxy ip to :7895 meta mark set 0x00000002 ct mark set 0x00000200 accept comment "zoro-exit" # handle 95'
+{
+	printf '%s\n' "$classifier_lookalike"
+	cat "$STATE"
+} >"$STATE.new"
+mv "$STATE.new" "$STATE"
+out_status_before=$(run status 2>&1)
+out_check_before=$(run check 2>&1)
+out=$(run off 2>&1)
+rc=$?
+out_after=$(run check 2>&1)
+if [ "$rc" -eq 0 ] && ! grep -qF 'comment "zoro-exit"' "$STATE" &&
+	! printf '%s\n' "$out_status_before" "$out_check_before" "$out" "$out_after" |
+	grep -q '^preserved_tagged_rules='; then
+	ok 'a tagged rule in the managed chain is removed, not reported as preserved'
+else
+	bad "the managed-chain slot was not treated as managed [rc=$rc kept=$(grep -c 'zoro-exit' "$STATE") before=$out_status_before]"
+fi
+
+# A counter on the data rule is decoration, not a different rule: the CLI must
+# recognise the installed rule instead of deleting and reinserting it.
+reset_state
+add_zoro
+add_dns
+: >"$IPDIR/rule"
+: >"$IPDIR/route"
+printf 'on\n' >"$TMP/requested"
+sed -i 's/meta l4proto tcp tproxy ip to :7895/meta l4proto tcp counter packets 0 bytes 0 tproxy ip to :7895/' "$STATE"
+out=$(run check)
+rc=$?
+check_mut=$(grep -c . "$MUT" || true)
+out2=$(run ensure)
+rc2=$?
+ensure_mut=$(grep -c . "$MUT" || true)
+if [ "$rc" -eq 0 ] && has "$out" 'order=ok' && [ "$rc2" -eq 0 ] &&
+	[ "$check_mut" -eq 0 ] && [ "$ensure_mut" -eq 0 ] &&
+	grep -qF 'counter packets 0 bytes 0' "$STATE"; then
+	ok 'a counter on the data rule does not make the CLI reinstall it'
+else
+	bad "a counter on the data rule made it look missing [rc=$rc/$rc2 mut=$check_mut/$ensure_mut out=$out]"
+fi
+
+# The owned pair is IPv4-only, so an IPv6-only port-53 rule above it cannot
+# preempt it and must not be reported as a competitor.
+reset_state
+add_zoro
+add_dns
+: >"$IPDIR/rule"
+: >"$IPDIR/route"
+printf 'on\n' >"$TMP/requested"
+{
+	printf '%s\n' 'meta nfproto ipv6 udp dport 53 meta mark set 0x00000002 accept # handle 84'
+	cat "$FAKE_SF_OUT_STATE"
+} >"$FAKE_SF_OUT_STATE.new"
+mv "$FAKE_SF_OUT_STATE.new" "$FAKE_SF_OUT_STATE"
+out=$(run check)
+rc=$?
+if [ "$rc" -eq 0 ] && has "$out" 'dns=ok'; then
+	ok 'an IPv6-only rule does not preempt the IPv4 pair'
+else
+	bad "an IPv6-only rule was called a competitor [rc=$rc out=$out]"
+fi
+
+# ensure in off and unset states must clean standalone sw_lan_tproxy rules even
+# when no DNS rules or policy route exist (managed slot ownership).
+reset_state
+add_zoro
+: >"$FAKE_SF_PRE_STATE"
+: >"$FAKE_KS_OUT_STATE"
+printf 'off\n' >"$TMP/requested"
+out=$(run ensure 2>&1)
+rc=$?
+if [ "$rc" -eq 0 ] && has "$out" 'health=cleaned' &&
+	[ ! -e "$IPDIR/rule" ] && [ ! -e "$IPDIR/route" ] &&
+	! grep -qF 'comment "zoro-exit"' "$STATE"; then
+	ok 'ensure cleans standalone canonical managed-slot rule under requested=off'
+else
+	bad "ensure missed standalone canonical managed-slot rule [rc=$rc out=$out]"
+fi
+
+reset_state
+printf '%s\n' \
+	'iifname "br-lan" meta nfproto ipv4 meta l4proto tcp ct state established tproxy ip to :7895 meta mark set 0x00000002 ct mark set 0x00000200 accept comment "zoro-exit" # handle 95' \
+	'iifname "br-lan" meta nfproto ipv4 meta l4proto tcp tproxy ip to :10800 meta mark set 0x00000001 accept # handle 10' \
+	>"$STATE"
+: >"$FAKE_SF_PRE_STATE"
+: >"$FAKE_KS_OUT_STATE"
+out=$(run ensure 2>&1)
+rc=$?
+if [ "$rc" -eq 0 ] && has "$out" 'health=cleaned' &&
+	[ ! -e "$IPDIR/rule" ] && [ ! -e "$IPDIR/route" ] &&
+	! grep -qF 'comment "zoro-exit"' "$STATE"; then
+	ok 'ensure cleans standalone variant managed-slot rule when requested file is unset'
+else
+	bad "ensure missed standalone variant managed-slot rule when unset [rc=$rc out=$out]"
+fi
+
+# off must fail closed (and never stop zoro-xray) when a variant tagged rule in
+# sw_lan_tproxy prerouting cannot be deleted.
+reset_state
+printf '%s\n' \
+	'iifname "br-lan" meta nfproto ipv4 meta l4proto tcp quota over 1 mbytes tproxy ip to :7895 meta mark set 0x00000002 ct mark set 0x00000200 accept comment "zoro-exit" # handle 96' \
+	'iifname "br-lan" meta nfproto ipv4 meta l4proto tcp tproxy ip to :10800 meta mark set 0x00000001 accept # handle 10' \
+	>"$STATE"
+: >"$FAKE_SF_PRE_STATE"
+: >"$FAKE_KS_OUT_STATE"
+: >"$IPDIR/rule"
+: >"$IPDIR/route"
+: >"$SERVICE_LOG"
+printf 'on\n' >"$TMP/requested"
+out=$(FAKE_DELETE_FAIL=1 run off 2>&1)
+rc=$?
+if [ "$rc" -ne 0 ] && grep -qF 'comment "zoro-exit"' "$STATE" && [ ! -s "$SERVICE_LOG" ]; then
+	ok 'off fails closed and preserves xray when variant managed-slot deletion fails'
+else
+	bad "off stopped service despite surviving variant managed-slot rule [rc=$rc svc=$(cat "$SERVICE_LOG")]"
+fi
+
+# log statements with extended flags/options on the data rule are decoration
+# and must pass check/ensure without reinstalling.
+reset_state
+add_zoro
+add_dns
+: >"$IPDIR/rule"
+: >"$IPDIR/route"
+printf 'on\n' >"$TMP/requested"
+sed -i 's/meta l4proto tcp tproxy ip to :7895/meta l4proto tcp log prefix "zoro " level info flags all tproxy ip to :7895/' "$STATE"
+out=$(run check)
+rc=$?
+check_mut=$(grep -c . "$MUT" || true)
+out2=$(run ensure)
+rc2=$?
+ensure_mut=$(grep -c . "$MUT" || true)
+if [ "$rc" -eq 0 ] && has "$out" 'order=ok' && [ "$rc2" -eq 0 ] &&
+	[ "$check_mut" -eq 0 ] && [ "$ensure_mut" -eq 0 ] &&
+	grep -qF 'flags all' "$STATE"; then
+	ok 'an extended log statement on the data rule does not make the CLI reinstall it'
+else
+	bad "an extended log statement made the data rule look missing [rc=$rc/$rc2 mut=$check_mut/$ensure_mut out=$out]"
+fi
+
+# Non-TCP/UDP ICMP and IPv6-ICMP drops ahead of the DNS rules cannot preempt IPv4
+# port-53 traffic, whereas a bare verdict with a spoofed log prefix still can.
+reset_state
+add_zoro
+add_dns
+: >"$IPDIR/rule"
+: >"$IPDIR/route"
+printf 'on\n' >"$TMP/requested"
+{
+	printf '%s\n' 'ip protocol icmp drop # handle 85'
+	printf '%s\n' 'ip6 nexthdr ipv6-icmp drop # handle 86'
+	printf '%s\n' 'meta l4proto { icmp, ipv6-icmp } drop # handle 87'
+	cat "$FAKE_SF_OUT_STATE"
+} >"$FAKE_SF_OUT_STATE.new"
+mv "$FAKE_SF_OUT_STATE.new" "$FAKE_SF_OUT_STATE"
+out=$(run check)
+rc=$?
+if [ "$rc" -eq 0 ] && has "$out" 'dns=ok'; then
+	ok 'ICMP and IPv6-ICMP drops ahead of the DNS pair are not flagged as preemptors'
+else
+	bad "ICMP/IPv6-ICMP drop was misclassified as a DNS preemptor [rc=$rc out=$out]"
+fi
+
+{
+	printf '%s\n' 'log prefix "oifname br-lan" accept # handle 89'
+	cat "$FAKE_SF_OUT_STATE"
+} >"$FAKE_SF_OUT_STATE.new"
+mv "$FAKE_SF_OUT_STATE.new" "$FAKE_SF_OUT_STATE"
+out=$(run check 2>&1)
+rc=$?
+if [ "$rc" -ne 0 ] && has "$out" 'dns=misplaced'; then
+	ok 'a bare verdict with oifname inside a log prefix is still caught as a preemptor'
+else
+	bad "a bare verdict with oifname inside log prefix evaded preemptor detection [rc=$rc out=$out]"
+fi
+
+# ct state accept is allowed ahead of DNS rules, whereas a bare reject rule is caught.
+reset_state
+add_zoro
+add_dns
+: >"$IPDIR/rule"
+: >"$IPDIR/route"
+printf 'on\n' >"$TMP/requested"
+{
+	printf '%s\n' 'ct state established,related accept # handle 90'
+	cat "$FAKE_SF_OUT_STATE"
+} >"$FAKE_SF_OUT_STATE.new"
+mv "$FAKE_SF_OUT_STATE.new" "$FAKE_SF_OUT_STATE"
+out=$(run check)
+rc=$?
+if [ "$rc" -eq 0 ] && has "$out" 'dns=ok'; then
+	ok 'ct state accept ahead of the DNS pair is not flagged as a preemptor'
+else
+	bad "ct state accept was misclassified as a DNS preemptor [rc=$rc out=$out]"
+fi
+
+{
+	printf '%s\n' 'reject # handle 91'
+	cat "$FAKE_SF_OUT_STATE"
+} >"$FAKE_SF_OUT_STATE.new"
+mv "$FAKE_SF_OUT_STATE.new" "$FAKE_SF_OUT_STATE"
+out=$(run check 2>&1)
+rc=$?
+if [ "$rc" -ne 0 ] && has "$out" 'dns=misplaced'; then
+	ok 'a bare reject rule ahead of the DNS pair is caught as a preemptor'
+else
+	bad "a bare reject rule evaded preemptor detection [rc=$rc out=$out]"
+fi
+
+# Mid-scan unreadable failure after scanning a foreign tagged rule in an earlier
+# chain must return unknown without leaking a partial preserved_tagged_rules count.
+reset_state
+add_zoro
+add_dns
+: >"$IPDIR/rule"
+: >"$IPDIR/route"
+printf 'on\n' >"$TMP/requested"
+printf '%s\n' 'ip saddr 192.0.2.9 meta nfproto ipv4 meta l4proto udp meta mark 0x00000002 tproxy ip to :7895 meta mark set 0x00000002 accept comment "zoro-exit" # handle 98' >"$FAKE_SF_PRE_STATE"
+rm -f "$FAKE_KS_OUT_STATE"
+out=$(run check 2>&1)
+rc=$?
+if [ "$rc" -eq 3 ] && has "$out" 'mode=unknown' && has "$out" 'nft=unreadable' &&
+	! printf '%s\n' "$out" | grep -q '^preserved_tagged_rules='; then
+	ok 'mid-scan nft=unreadable check does not emit a partial preserved_tagged_rules count'
+else
+	bad "mid-scan nft=unreadable leaked partial preserved_tagged_rules [rc=$rc out=$out]"
+fi
+: >"$FAKE_KS_OUT_STATE"
+
+# Wrapped multi-line exemptions ahead of Zoro DNS rules must not trigger the
+# bare-verdict preemptor check, while wrapped dport-53 sets must retain their handle.
+reset_state
+add_zoro
+add_dns
+: >"$IPDIR/rule"
+: >"$IPDIR/route"
+printf 'on\n' >"$TMP/requested"
+{
+	printf '%s\n' 'ip daddr { 10.0.0.0/8,'
+	printf '%s\n' '192.168.0.0/16 } accept # handle 55'
+	printf '%s\n' 'ip6 daddr { ::1/128,'
+	printf '%s\n' 'fe80::/10 } accept # handle 56'
+	cat "$FAKE_SF_OUT_STATE"
+} >"$FAKE_SF_OUT_STATE.new"
+mv "$FAKE_SF_OUT_STATE.new" "$FAKE_SF_OUT_STATE"
+out=$(run check)
+rc=$?
+if [ "$rc" -eq 0 ] && has "$out" 'dns=ok'; then
+	ok 'wrapped multi-line exemptions ahead of the DNS pair are not flagged as preemptors'
+else
+	bad "wrapped multi-line exemption was misclassified as a preemptor [rc=$rc out=$out]"
+fi
+
+reset_state
+add_zoro
+add_dns
+: >"$IPDIR/rule"
+: >"$IPDIR/route"
+printf 'on\n' >"$TMP/requested"
+{
+	printf '%s\n' 'udp dport { 53,'
+	printf '%s\n' '853 } meta mark set 0x00000001 accept # handle 57'
+	cat "$FAKE_SF_OUT_STATE"
+} >"$FAKE_SF_OUT_STATE.new"
+mv "$FAKE_SF_OUT_STATE.new" "$FAKE_SF_OUT_STATE"
+out=$(run check 2>&1)
+rc=$?
+out_ens=$(run ensure 2>&1)
+rc_ens=$?
+out_after=$(run check 2>&1)
+rc_after=$?
+if [ "$rc" -ne 0 ] && has "$out" 'dns=misplaced' && [ "$rc_ens" -eq 0 ] &&
+	has "$out_ens" 'health=repaired' && grep -q 'position 57' "$MUT" &&
+	[ "$rc_after" -eq 0 ] && has "$out_after" 'dns=ok'; then
+	ok 'wrapped dport-53 preemptor is detected and repaired ahead of handle 57'
+else
+	bad "wrapped dport-53 preemptor handling failed [rc=$rc/$rc_ens/$rc_after out=$out mut=$(cat "$MUT")]"
+fi
+
+# Bare icmp/icmpv6 payload rules without ip protocol/meta l4proto headers must
+# not trigger bare-verdict preemption, while reject with icmp type still does.
+reset_state
+add_zoro
+add_dns
+: >"$IPDIR/rule"
+: >"$IPDIR/route"
+printf 'on\n' >"$TMP/requested"
+{
+	printf '%s\n' 'icmp type echo-request drop # handle 58'
+	printf '%s\n' 'icmpv6 type nd-neighbor-solicit accept # handle 59'
+	cat "$FAKE_SF_OUT_STATE"
+} >"$FAKE_SF_OUT_STATE.new"
+mv "$FAKE_SF_OUT_STATE.new" "$FAKE_SF_OUT_STATE"
+out_icmp=$(run check)
+rc_icmp=$?
+{
+	printf '%s\n' 'reject with icmp type port-unreachable # handle 60'
+	cat "$FAKE_SF_OUT_STATE"
+} >"$FAKE_SF_OUT_STATE.new"
+mv "$FAKE_SF_OUT_STATE.new" "$FAKE_SF_OUT_STATE"
+out_rej=$(run check 2>&1)
+rc_rej=$?
+if [ "$rc_icmp" -eq 0 ] && has "$out_icmp" 'dns=ok' &&
+	[ "$rc_rej" -ne 0 ] && has "$out_rej" 'dns=misplaced'; then
+	ok 'bare icmp/icmpv6 payload rules are ignored while reject with icmp type is caught as a preemptor'
+else
+	bad "icmp payload vs reject-with-icmp preemptor check failed [rc=$rc_icmp/$rc_rej out_icmp=$out_icmp out_rej=$out_rej]"
+fi
+
+# Mixed L4 protocol sets containing tcp or udp alongside icmp/other protocols
+# still match DNS traffic and must be detected independently as preemptors.
+reset_state
+add_zoro
+add_dns
+: >"$IPDIR/rule"
+: >"$IPDIR/route"
+printf 'on\n' >"$TMP/requested"
+{
+	printf '%s\n' 'meta l4proto { tcp, udp, icmp } accept # handle 62'
+	cat "$FAKE_SF_OUT_STATE"
+} >"$FAKE_SF_OUT_STATE.new"
+mv "$FAKE_SF_OUT_STATE.new" "$FAKE_SF_OUT_STATE"
+out_mix=$(run check 2>&1)
+rc_mix=$?
+if [ "$rc_mix" -ne 0 ] && has "$out_mix" 'dns=misplaced'; then
+	ok 'mixed meta l4proto set containing tcp/udp alongside icmp is flagged as a preemptor'
+else
+	bad "mixed meta l4proto set with tcp/udp before icmp evaded preemptor check [rc=$rc_mix out=$out_mix]"
+fi
+
+reset_state
+add_zoro
+add_dns
+: >"$IPDIR/rule"
+: >"$IPDIR/route"
+printf 'on\n' >"$TMP/requested"
+{
+	printf '%s\n' 'ip protocol { tcp, icmp } accept # handle 63'
+	cat "$FAKE_SF_OUT_STATE"
+} >"$FAKE_SF_OUT_STATE.new"
+mv "$FAKE_SF_OUT_STATE.new" "$FAKE_SF_OUT_STATE"
+out_mix_ip=$(run check 2>&1)
+rc_mix_ip=$?
+if [ "$rc_mix_ip" -ne 0 ] && has "$out_mix_ip" 'dns=misplaced'; then
+	ok 'mixed ip protocol set containing tcp/udp alongside icmp is flagged as a preemptor'
+else
+	bad "mixed ip protocol set with tcp/udp before icmp evaded preemptor check [rc=$rc_mix_ip out=$out_mix_ip]"
+fi
+
+# Numeric nft protocol rendering (e.g., when /etc/protocols is absent or nft -nn)
+reset_state
+printf 'iifname "br-lan" meta nfproto ipv4 meta l4proto 6 tproxy ip to :10800 meta mark set 0x00000001 ct mark set 0x00000100 accept # handle 38\n' >"$STATE"
+add_zoro
+add_dns
+sed -i 's/meta l4proto tcp/meta l4proto 6/' "$STATE"
+printf '%s\n' \
+	'meta nfproto ipv4 meta l4proto 17 meta mark 0x00000002 tproxy ip to :7895 meta mark set 0x00000002 accept comment "zoro-exit" # handle 1' \
+	'meta nfproto ipv4 meta l4proto 6 meta mark 0x00000002 tproxy ip to :7895 meta mark set 0x00000002 accept comment "zoro-exit" # handle 6' \
+	>"$FAKE_SF_PRE_STATE"
+: >"$IPDIR/rule"
+: >"$IPDIR/route"
+printf '1000:\tfrom all fwmark 0x2 lookup 101 \n' >"$IPDIR/rule"
+printf 'local default dev lo scope host \n' >"$IPDIR/route"
+printf 'on\n' >"$TMP/requested"
+out_num=$(run check)
+rc_num=$?
+status_num=$(run status)
+rc_status_num=$?
+if [ "$rc_num" -eq 0 ] && [ "$rc_status_num" -eq 0 ] && has "$out_num" 'order=ok' &&
+	has "$out_num" 'dns=ok' && has "$status_num" 'surflare_10800=yes' && has "$status_num" 'order=ok' &&
+	has "$status_num" 'dns=ok'; then
+	ok 'numeric meta l4proto 6/17 and handle 6 preserve status/check order=ok and dns=ok'
+else
+	bad "numeric meta l4proto 6/17 handling failed [rc=$rc_num/$rc_status_num out=$out_num status=$status_num]"
+fi
+
+# Numeric ICMP/IPv6-ICMP protocol numbers are ignored, while numeric TCP/UDP sets still preempt.
+{
+	printf '%s\n' 'ip protocol 1 drop # handle 70'
+	printf '%s\n' 'ip6 nexthdr 58 drop # handle 71'
+	printf '%s\n' 'meta l4proto { 1, 58 } drop # handle 72'
+	cat "$FAKE_SF_OUT_STATE"
+} >"$FAKE_SF_OUT_STATE.new"
+mv "$FAKE_SF_OUT_STATE.new" "$FAKE_SF_OUT_STATE"
+out_num_icmp=$(run check)
+rc_num_icmp=$?
+{
+	printf '%s\n' 'meta l4proto { 1, 6, 17 } accept # handle 73'
+	cat "$FAKE_SF_OUT_STATE"
+} >"$FAKE_SF_OUT_STATE.new"
+mv "$FAKE_SF_OUT_STATE.new" "$FAKE_SF_OUT_STATE"
+out_num_mix=$(run check 2>&1)
+rc_num_mix=$?
+if [ "$rc_num_icmp" -eq 0 ] && has "$out_num_icmp" 'dns=ok' &&
+	[ "$rc_num_mix" -ne 0 ] && has "$out_num_mix" 'dns=misplaced'; then
+	ok 'numeric ICMP/58 rules are ignored while numeric TCP/UDP sets trigger dns=misplaced'
+else
+	bad "numeric preemptor classification failed [rc_icmp=$rc_num_icmp rc_mix=$rc_num_mix out_icmp=$out_num_icmp out_mix=$out_num_mix]"
+fi
+
+# SESSION_MODE=retired allows on/off using surflare-retired anchor and active killswitch.
+reset_state
+printf 'SESSION_MODE="retired"\n' >"$TMP/mode.conf"
+printf 'iifname "br-lan" meta nfproto ipv4 meta l4proto 6 reject with tcp reset comment "surflare-retired" # handle 40\n' >"$STATE"
+out_ret_on=$(run on 2>&1)
+rc_ret_on=$?
+if [ "$rc_ret_on" -eq 0 ] && has "$out_ret_on" 'on: LAN TCP -> 7895; router DNS -> 7895 (SESSION_MODE=retired)'; then
+	ok 'SESSION_MODE=retired allows on against numeric surflare-retired anchor'
+else
+	bad "SESSION_MODE=retired on failed [rc=$rc_ret_on out=$out_ret_on]"
+fi
+
+out_ret_off=$(run off 2>&1)
+rc_ret_off=$?
+if [ "$rc_ret_off" -eq 0 ] && has "$out_ret_off" 'off: Zoro rule removed; retired reject + killswitch remain active'; then
+	ok 'SESSION_MODE=retired allows off when retired anchor and active killswitch exist'
+else
+	bad "SESSION_MODE=retired off failed [rc=$rc_ret_off out=$out_ret_off]"
+fi
+
+# Empty inet killswitch table (no forward/output reject rules) must refuse off in retired mode.
+reset_state
+printf 'SESSION_MODE="retired"\n' >"$TMP/mode.conf"
+printf 'iifname "br-lan" meta nfproto ipv4 meta l4proto tcp reject with tcp reset comment "surflare-retired" # handle 40\n' >"$STATE"
+add_zoro
+out_ks_empty=$(FAKE_KS_EMPTY=1 run off 2>&1)
+rc_ks_empty=$?
+if [ "$rc_ks_empty" -ne 0 ] && printf '%s\n' "$out_ks_empty" | grep -q 'Killswitch table missing in SESSION_MODE=retired'; then
+	ok 'SESSION_MODE=retired refuses off without --force when inet killswitch table is empty'
+else
+	bad "SESSION_MODE=retired off accepted empty killswitch [rc=$rc_ks_empty out=$out_ks_empty]"
+fi
+
+# Unknown SESSION_MODE fails closed on both on and off without --force.
+reset_state
+printf 'SESSION_MODE="bogus"\n' >"$TMP/mode.conf"
+out_unk_on=$(run on 2>&1)
+rc_unk_on=$?
+add_zoro
+out_unk_off=$(run off 2>&1)
+rc_unk_off=$?
+if [ "$rc_unk_on" -ne 0 ] && [ "$rc_unk_off" -ne 0 ] &&
+	printf '%s\n' "$out_unk_on" | grep -q 'unrecognized SESSION_MODE' &&
+	printf '%s\n' "$out_unk_off" | grep -q 'unrecognized SESSION_MODE'; then
+	ok 'unrecognized SESSION_MODE refuses both on and off without --force'
+else
+	bad "unrecognized SESSION_MODE did not fail closed [rc=$rc_unk_on/$rc_unk_off]"
+fi
+
+# Tombstone handle + order_before_tombstone also accept numeric meta l4proto 6 and counter/log decoration.
+reset_state
+printf 'iifname "br-lan" meta nfproto ipv4 meta l4proto 6 counter packets 0 bytes 0 reject with tcp reset comment "surflare-tproxy-down" # handle 44\n' >"$STATE"
+out_tb=$(run on --force 2>&1)
+rc_tb=$?
+if [ "$rc_tb" -eq 0 ] && grep -q 'position 44' "$MUT"; then
+	ok 'on orders Zoro ahead of decorated numeric meta l4proto 6 tombstone handle'
+else
+	bad "numeric meta l4proto 6 tombstone anchor failed [rc=$rc_tb out=$out_tb mut=$(cat "$MUT")]"
+fi
+
+# Partial killswitch (single chain only) must refuse zoro-exit off in SESSION_MODE=retired.
+reset_state
+printf 'SESSION_MODE="retired"\n' >"$TMP/mode.conf"
+printf 'iifname "br-lan" meta nfproto ipv4 meta l4proto 6 log prefix "ret " reject with tcp reset comment "surflare-retired" # handle 40\n' >"$STATE"
+add_zoro
+out_ks_fwd=$(FAKE_KS_PARTIAL=fwd run off 2>&1)
+rc_ks_fwd=$?
+out_ks_out=$(FAKE_KS_PARTIAL=out run off 2>&1)
+rc_ks_out=$?
+if [ "$rc_ks_fwd" -ne 0 ] && [ "$rc_ks_out" -ne 0 ] &&
+	printf '%s\n' "$out_ks_fwd" | grep -q 'Killswitch table missing in SESSION_MODE=retired' &&
+	printf '%s\n' "$out_ks_out" | grep -q 'Killswitch table missing in SESSION_MODE=retired'; then
+	ok 'SESSION_MODE=retired refuses off without --force on single-chain partial killswitch'
+else
+	bad "single-chain partial killswitch off check failed [rc=$rc_ks_fwd/$rc_ks_out]"
+fi
+
+# Negated protocol/nfproto selectors, meta nfproto 2/10, and log-option-before-prefix evasion.
+reset_state
+add_zoro
+add_dns
+: >"$IPDIR/rule"
+: >"$IPDIR/route"
+printf '1000:\tfrom all fwmark 0x2 lookup 101 \n' >"$IPDIR/rule"
+printf 'local default dev lo scope host \n' >"$IPDIR/route"
+printf 'on\n' >"$TMP/requested"
+for susp in \
+	'meta l4proto != 1 accept # handle 80' \
+	'meta nfproto != 10 accept # handle 81' \
+	'meta l4proto 6 log level warn prefix "oifname br-lan " accept # handle 82'; do
+	reset_state
+	add_zoro
+	add_dns
+	printf 'on\n' >"$TMP/requested"
+	{
+		printf '%s\n' "$susp"
+		cat "$FAKE_SF_OUT_STATE"
+	} >"$FAKE_SF_OUT_STATE.new"
+	mv "$FAKE_SF_OUT_STATE.new" "$FAKE_SF_OUT_STATE"
+	out_neg=$(run check 2>&1)
+	rc_neg=$?
+	if [ "$rc_neg" -ne 0 ] && has "$out_neg" 'dns=misplaced'; then
+		ok "dns_preempt_lines catches [$susp]"
+	else
+		bad "dns_preempt_lines missed [$susp] rc=$rc_neg out=$out_neg"
+	fi
+done
+
+reset_state
+add_zoro
+add_dns
+: >"$IPDIR/rule"
+: >"$IPDIR/route"
+printf '1000:\tfrom all fwmark 0x2 lookup 101 \n' >"$IPDIR/rule"
+printf 'local default dev lo scope host \n' >"$IPDIR/route"
+printf 'on\n' >"$TMP/requested"
+{
+	printf '%s\n' 'meta nfproto 10 udp dport 53 meta mark set 0x00000002 accept # handle 83'
+	cat "$FAKE_SF_OUT_STATE"
+} >"$FAKE_SF_OUT_STATE.new"
+mv "$FAKE_SF_OUT_STATE.new" "$FAKE_SF_OUT_STATE"
+out_nf10=$(run check 2>&1)
+rc_nf10=$?
+if [ "$rc_nf10" -eq 0 ] && has "$out_nf10" 'dns=ok'; then
+	ok 'dns_preempt_lines ignores positive [meta nfproto 10] IPv6 rule (dns=ok)'
+else
+	bad "dns_preempt_lines flagged [meta nfproto 10] as preemptor rc=$rc_nf10 out=$out_nf10"
+fi
+
+# Malformed mode.conf syntax or empty SESSION_MODE= fails closed as unknown.
+for badmc in 'SESSION_MODE = "retired"' 'SESSION_MODE=""' 'SESSON_MODE="retired"'; do
+	reset_state
+	printf '%s\n' "$badmc" >"$TMP/mode.conf"
+	out_bmc_on=$(run on 2>&1)
+	rc_bmc_on=$?
+	add_zoro
+	out_bmc_off=$(run off 2>&1)
+	rc_bmc_off=$?
+	if [ "$rc_bmc_on" -ne 0 ] && [ "$rc_bmc_off" -ne 0 ] &&
+		printf '%s\n' "$out_bmc_on" | grep -q 'unrecognized SESSION_MODE' &&
+		printf '%s\n' "$out_bmc_off" | grep -q 'unrecognized SESSION_MODE'; then
+		ok "malformed mode.conf [$badmc] fails closed on both on and off"
+	else
+		bad "malformed mode.conf [$badmc] leaked through [rc=$rc_bmc_on/$rc_bmc_off]"
+	fi
+done
+
+reset_state
+printf 'on\n' >"$TMP/requested"
+out_chk_nt=$(FAKE_ABSENT_SF_OUTPUT=1 run check 2>&1)
+rc_chk_nt=$?
+if [ "$rc_chk_nt" -eq 4 ] && has "$out_chk_nt" 'mode=lost' && has "$out_chk_nt" 'nft=missing' &&
+	has "$out_chk_nt" 'reason=no-table'; then
+	ok 'check exits 4 and reports nft=missing when table/chain is absent while request is on'
+else
+	bad "check hid absent table under request=on [rc=$rc_chk_nt] $out_chk_nt"
+fi
+
 echo "pass=$pass fail=$fail"
-[ "$fail" -eq 0 ] && [ "$pass" -eq 120 ]
+[ "$fail" -eq 0 ] && [ "$pass" -eq 189 ]

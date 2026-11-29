@@ -1,0 +1,1 @@
+		if [ "$(printf '%s\n' "$ours" | wc -l)" -eq 1 ] &&

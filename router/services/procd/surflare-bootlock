@@ -1,11 +1,14 @@
 #!/bin/sh /etc/rc.common
 # shellcheck disable=SC2034  # USE_PROCD/START/STOP consumed by rc.common
+# shellcheck disable=SC3043  # local is supported by busybox ash
 
 # Boot-time lockdown: block LAN overseas traffic before surflare-watchdog
 # starts.  Loads a minimal nft table at S18 (before S19firewall/S20network)
 # that REJECTs non-RFC1918 forwarded traffic from br-lan.  The watchdog
-# removes this table once its own killswitch is armed; a 120s self-destruct
-# timer prevents permanent lockout if the watchdog never starts.
+# removes this table once its own killswitch is armed; in surflare mode a
+# 120s self-destruct timer prevents permanent lockout if the watchdog never
+# starts, while in retired/unknown mode the lock is retained until an active
+# killswitch replaces it.
 
 USE_PROCD=1
 START=18
@@ -13,13 +16,75 @@ STOP=99
 
 TABLE_NAME="surflare_boot_lock"
 
-start_service() {
-    # Skip if the real killswitch is already armed (fast restart)
-    if nft list table inet killswitch >/dev/null 2>&1; then
-        return 0
-    fi
+_session_mode() {
+	local _mc="${SURFLARE_MODE_CONF:-/etc/surflare/mode.conf}"
+	[ -e "$_mc" ] || [ -L "$_mc" ] || {
+		printf 'surflare'
+		return 0
+	}
+	[ -f "$_mc" ] && [ -r "$_mc" ] || {
+		printf 'unknown'
+		return 0
+	}
+	awk '
+		function unwrap_val(v,    q1, q2) {
+			sub(/^[[:space:]]+/, "", v)
+			sub(/[[:space:]]+$/, "", v)
+			if (length(v) >= 2) {
+				q1 = substr(v, 1, 1)
+				q2 = substr(v, length(v), 1)
+				if ((q1 == "\"" || q1 == "\047") && q1 == q2) {
+					v = substr(v, 2, length(v) - 2)
+					sub(/^[[:space:]]+/, "", v)
+					sub(/[[:space:]]+$/, "", v)
+				}
+			}
+			return v
+		}
+		BEGIN { sess = "surflare"; bad = 0 }
+		{
+			line = $0
+			sub(/\r$/, "", line)
+			sub(/[[:space:]]*#.*$/, "", line)
+			sub(/^[[:space:]]+/, "", line)
+			sub(/[[:space:]]+$/, "", line)
+			if (line == "") next
+			if (line ~ /^MODE=/) {
+				val = unwrap_val(substr(line, 6))
+				if (val !~ /^(rule|global)$/) { bad = 1; exit }
+				next
+			}
+			if (line ~ /^SESSION_MODE=/) {
+				val = unwrap_val(substr(line, 14))
+				if (val == "surflare" || val == "retired") { sess = val; next }
+				bad = 1; exit
+			}
+			bad = 1; exit
+		}
+		END { print (bad ? "unknown" : sess) }
+	' "$_mc" 2>/dev/null || printf 'unknown'
+}
 
-    nft -f - <<'NFTEOF'
+_killswitch_active() {
+	local _ks
+	_ks=$(nft list table inet killswitch 2>/dev/null) || return 1
+	printf '%s\n' "$_ks" | awk '
+		/^[[:space:]]*chain (forward|output)[[:space:]]*\{/ { c = $2; next }
+		c != "" && /^[[:space:]]*\}[[:space:]]*$/ { c = ""; next }
+		c != "" && /reject/ { seen[c] = 1 }
+		END { exit !(seen["forward"] && seen["output"]) }
+	'
+}
+
+start_service() {
+	# Skip only when an active killswitch with forward+output reject rules is
+	# already armed; an empty or chainless inet killswitch table does not skip.
+	if _killswitch_active; then
+		return 0
+	fi
+
+	if nft -f - <<'NFTEOF'; then
+destroy table inet surflare_boot_lock
 table inet surflare_boot_lock {
     chain forward {
         type filter hook forward priority -200; policy accept;
@@ -44,24 +109,37 @@ table inet surflare_boot_lock {
     }
 }
 NFTEOF
-
-    if [ $? -eq 0 ]; then
-        logger -t surflare-bootlock "Boot lock armed (S18, self-destruct 120s)"
-        # Self-destruct: prevent permanent lockout if watchdog never starts.
-        # nft destroy is idempotent (always RC=0), so check existence first.
-        (sleep 120
-         if nft list table inet "$TABLE_NAME" >/dev/null 2>&1; then
-             nft destroy table inet "$TABLE_NAME" 2>/dev/null || true
-             logger -t surflare-bootlock "Boot lock self-destructed (120s timeout)"
-         else
-             logger -t surflare-bootlock "Boot lock 120s timer: table already removed"
-         fi) &
-    else
-        logger -t surflare-bootlock "ERROR: failed to arm boot lock"
-    fi
+		local _timeout="${BOOTLOCK_TIMEOUT:-120}"
+		logger -t surflare-bootlock "Boot lock armed (S18, check ${_timeout}s)"
+		# In surflare mode, self-destruct after timeout to prevent permanent
+		# lockout if the watchdog never starts. In retired/unknown mode, retain
+		# protection unless an active killswitch has replaced it (LAN SSH and
+		# Tailscale remain explicitly accepted above).
+		(
+			sleep "$_timeout"
+			if nft list table inet "$TABLE_NAME" >/dev/null 2>&1; then
+				if _killswitch_active; then
+					nft destroy table inet "$TABLE_NAME" 2>/dev/null || true
+					logger -t surflare-bootlock "Boot lock removed (${_timeout}s timer: active killswitch present)"
+				else
+					_sm=$(_session_mode 2>/dev/null || printf 'surflare')
+					if [ "$_sm" = "retired" ] || [ "$_sm" = "unknown" ]; then
+						logger -t surflare-bootlock "Boot lock retained (SESSION_MODE=${_sm}, active killswitch absent)"
+					else
+						nft destroy table inet "$TABLE_NAME" 2>/dev/null || true
+						logger -t surflare-bootlock "Boot lock self-destructed (${_timeout}s timeout)"
+					fi
+				fi
+			else
+				logger -t surflare-bootlock "Boot lock ${_timeout}s timer: table already removed"
+			fi
+		) 9>&- </dev/null >/dev/null 2>&1 &
+	else
+		logger -t surflare-bootlock "ERROR: failed to arm boot lock"
+	fi
 }
 
 stop_service() {
-    nft destroy table inet "$TABLE_NAME" 2>/dev/null || true
-    logger -t surflare-bootlock "Boot lock removed"
+	nft destroy table inet "$TABLE_NAME" 2>/dev/null || true
+	logger -t surflare-bootlock "Boot lock removed"
 }

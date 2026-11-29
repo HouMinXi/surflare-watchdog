@@ -1,0 +1,2 @@
+	_self_dial_report "$first" "insert failed: $first"
+}

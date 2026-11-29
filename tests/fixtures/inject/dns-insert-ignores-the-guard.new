@@ -1,0 +1,2 @@
+	if false; then
+		# The rule after the guard can be rendered over several lines

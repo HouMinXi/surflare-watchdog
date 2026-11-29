@@ -1,0 +1,2 @@
+			_rule_at_index "$listing" "$first_idx" |
+			grep -Eq "^fib daddr type local accept comment \"$_DNS_LOCAL_TAG\""

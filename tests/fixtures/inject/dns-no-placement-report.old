@@ -1,0 +1,4 @@
+		else
+			_dns_local_report "behind-dns" \
+				"the local-destination accept sits behind a DNS rule and will not match"
+		fi

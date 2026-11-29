@@ -51,12 +51,101 @@ NODE_CANDIDATES=("Chicago" "Miami" "Atlanta" "Los Angeles" "Dallas" "New York") 
 #   router "rule": surflare-proxy Smart Routing (CN direct, non-CN VPN).
 #   router "global": all LAN TCP via VPN (QUIC rejected at nft); cn_direct for CN bypass.
 #   laptop "global": all traffic through VPN; cn_ipv4 kernel-level CN bypass.
-MODE=""
-if [ -f /etc/surflare/mode.conf ]; then
-	# Safe parse: only accept MODE= assignments, reject arbitrary shell code.
-	_conf_mode=$(grep -E "^[[:space:]]*MODE=" /etc/surflare/mode.conf 2>/dev/null | tail -1 | cut -d= -f2- | tr -d "\"'")
-	[ -n "$_conf_mode" ] && MODE="$_conf_mode"
+BUNDLE_SELF_ROOT=""
+BUNDLE_SELF_ID=""
+_self_path=""
+for _fd in /proc/$$/fd/*; do
+	[ -e "$_fd" ] || continue
+	_t=$(readlink "$_fd" 2>/dev/null) || continue
+	case "$_t" in
+	*/usr/local/sbin/surflare_watchdog.sh)
+		_self_path="$_t"
+		break
+		;;
+	esac
+done
+if [ -z "$_self_path" ]; then
+	_self_path=$(readlink -f "${BASH_SOURCE[0]:-$0}" 2>/dev/null || true)
 fi
+case "$_self_path" in
+*/usr/local/sbin/surflare_watchdog.sh)
+	_cand_root="${_self_path%/usr/local/sbin/surflare_watchdog.sh}"
+	if [ -s "${_cand_root}/.bundle-release" ]; then
+		BUNDLE_SELF_ROOT="$_cand_root"
+		IFS= read -r BUNDLE_SELF_ID <"${_cand_root}/.bundle-release" || BUNDLE_SELF_ID=""
+		ZORO_EXIT_BIN="${ZORO_EXIT_BIN:-${BUNDLE_SELF_ROOT}/usr/bin/zoro-exit}"
+		SURFLARE_LAN_TPROXY_NFT="${SURFLARE_LAN_TPROXY_NFT:-${BUNDLE_SELF_ROOT}/etc/surflare-lan-tproxy.nft}"
+	fi
+	;;
+esac
+unset _fd _t _self_path _cand_root
+MODE_CONF="${SURFLARE_MODE_CONF:-/etc/surflare/mode.conf}"
+MODE=""
+_read_session_mode() {
+	local _mc="${1:-$MODE_CONF}" _field="${2:-session}"
+	if [ ! -e "$_mc" ] && [ ! -L "$_mc" ]; then
+		[ "$_field" = "session" ] && printf 'surflare'
+		return 0
+	fi
+	if [ ! -f "$_mc" ] || [ ! -r "$_mc" ]; then
+		[ "$_field" = "session" ] && printf 'unknown'
+		return 0
+	fi
+	awk -v want="$_field" '
+		function unwrap_val(v,    q1, q2) {
+			sub(/^[[:space:]]+/, "", v)
+			sub(/[[:space:]]+$/, "", v)
+			if (length(v) >= 2) {
+				q1 = substr(v, 1, 1)
+				q2 = substr(v, length(v), 1)
+				if ((q1 == "\"" || q1 == "\047") && q1 == q2) {
+					v = substr(v, 2, length(v) - 2)
+					sub(/^[[:space:]]+/, "", v)
+					sub(/[[:space:]]+$/, "", v)
+				}
+			}
+			return v
+		}
+		BEGIN { mode = ""; sess = "surflare"; bad = 0 }
+		{
+			line = $0
+			sub(/\r$/, "", line)
+			sub(/[[:space:]]*#.*$/, "", line)
+			sub(/^[[:space:]]+/, "", line)
+			sub(/[[:space:]]+$/, "", line)
+			if (line == "") next
+			if (line ~ /^MODE=/) {
+				val = unwrap_val(substr(line, 6))
+				if (val !~ /^(rule|global)$/) { bad = 1; exit }
+				mode = val
+				next
+			}
+			if (line ~ /^SESSION_MODE=/) {
+				val = unwrap_val(substr(line, 14))
+				if (val == "surflare" || val == "retired") { sess = val; next }
+				bad = 1; exit
+			}
+			bad = 1; exit
+		}
+		END {
+			if (want == "mode") {
+				if (!bad && mode != "") print mode
+			} else {
+				print (bad ? "unknown" : sess)
+			}
+		}
+	' "$_mc" 2>/dev/null || {
+		[ "$_field" = "session" ] && printf 'unknown'
+		return 0
+	}
+}
+_conf_mode=$(_read_session_mode "$MODE_CONF" mode)
+[ -n "$_conf_mode" ] && MODE="$_conf_mode"
+unset _conf_mode
+SESSION_MODE=$(_read_session_mode "$MODE_CONF")
+_session_mode_is_retired() {
+	[ "${SESSION_MODE:-surflare}" = "retired" ]
+}
 TRANSIT="Tokyo"                            # Transit server: "" = use TRANSIT_CANDIDATES (logged), "auto" = surflare picks (opaque)
 TRANSIT_CANDIDATES=("Tokyo" "Los Angeles" "Seoul")  # 2026-10-09 chain probe of all 16 auto-pool relays: Tokyo 5/5 avg 1.8s, LA 5/5 2.0s, Seoul 5/5 3.7s; HK members dead or flaky. Transit city only picks the middle hop, the exit IP is unchanged.
 TRANSIT_CONNECT_TIMEOUT=12             # max seconds for surflare connect per candidate
@@ -70,7 +159,11 @@ FAIL_THRESHOLD=4                      # Consecutive failures before reconnect
 FAIL_THRESHOLD_BASE=4                 # Base value for backoff reset
 FAIL_THRESHOLD_MAX=16                 # Upper bound for adaptive backoff
 LOCK_FILE=/run/surflare_watchdog.lock # Mutex lock to prevent concurrent reconnects
+_pidfile_env="${PIDFILE:-}"
 PIDFILE=/run/surflare_watchdog.pid    # PID file for reliable daemon shutdown
+[ -n "$_pidfile_env" ] && PIDFILE="$_pidfile_env" || PIDFILE="${REMOTE_ROOT:-}$PIDFILE"
+unset _pidfile_env
+BUNDLE_PIN_FILE="${BUNDLE_PIN_FILE:-${REMOTE_ROOT:-}/run/surflare_watchdog.bundle_pin}"
 RESTART_MARKER=/run/surflare_watchdog.restart  # set by main loop before reconnect; cleanup checks it
 ROTATION_STATE=/var/tmp/surflare_rotation  # Persists active node across restarts
 STORM_DWELL_MAX=900                    # a session dying younger than this counts as storm-killed
@@ -117,7 +210,8 @@ SURFLARE_UPGRADE_VERIFY=90                # seconds to poll local+egress after s
 SURFLARE_UPGRADE_POLL=10                  # seconds between verification polls
 SURFLARE_PROBE_FAIL_ALERT=5               # consecutive probe failures before alerting
 DIAG_GRACE_PERIOD=180                 # seconds: medium-severity diagnosis alerts wait this long before firing (0=off)
-SERVERCHAN_DAILY_CAP=3               # max Server Chan messages per day when bridge is down (0=unlimited)
+# max Server Chan messages per day when bridge is down (0=unlimited)
+SERVERCHAN_DAILY_CAP="${SERVERCHAN_DAILY_CAP:-3}"
 STORM_503_STATE="/run/surflare_503_state"  # urltest 503 counter (STATS / noise log only; not a verdict)
 STORM_503_RECENT=90                   # seconds: a 503 whose last_epoch is older than this
                                      # means the storm has gone quiet
@@ -138,6 +232,10 @@ _EGRESS_DEGRADED=0                      # run-scoped: 1 while last egress probe 
 TPROXY_NFT_STAMP="/run/surflare_tproxy_nft.stamp"  # md5 of /etc/surflare-lan-tproxy.nft at last _restore_tproxy
 ZORO_STATE_FILE="/etc/zoro-exit.requested"  # manual Zoro switch: "on" or "off"
 ZORO_UPLINK_INTERVAL=300              # seconds between Zoro SOCKS probes while requested-on
+# The rule identity this script checks for. It mirrors PORT and MARK in
+# router/zoro-exit; tests/test_zoro_uplink_alert.sh fails when the two drift.
+ZORO_TPROXY_PORT=7895
+ZORO_TPROXY_MARK="0x00000002"
 NODE_HEALTH_FILE="/var/run/surflare_node_health.json"
 NODE_ERR_ROTATE_THRESHOLD=50    # current-node outbound error count to trigger proactive rotation
 NODE_ERR_HEALTHY_MAX=10         # candidate healthy threshold, aligned with _node_is_log_healthy (>10 = unhealthy). Absent key = 0 = healthy.
@@ -163,10 +261,28 @@ OBS_HEARTBEAT_EVERY=20                # log heartbeat every N observability prob
 TRANSIENT_THRESHOLD=6                 # consecutive external timeouts (local state OK) before escalating to fail_count
 AUTH_FAIL_THRESHOLD=3                 # consecutive auth refresh failures before forcing reconnect
 BYPASS_LAN_DEVICES=""                 # space-separated LAN IPs that skip tproxy (e.g. "192.168.100.147 192.168.100.148")
-# One MAC per line; current IP resolved from /tmp/dhcp.leases at connect time
+# One MAC per line; router maintenance resolves IPv4 from /tmp/dhcp.leases.
 BYPASS_LAN_MACS_FILE="/etc/surflare/bypass-macs.conf"
-_DNS_RESTART_MAX=3                    # max SmartDNS restarts per window
-_DNS_RESTART_WINDOW=600               # rate limiter window (seconds)
+SMARTDNS_PORT="${SMARTDNS_PORT:-6053}"
+SMARTDNS_PROBE_DOMAIN="${SMARTDNS_PROBE_DOMAIN:-baidu.com}"
+SMARTDNS_DOMESTIC_PROBE_DOMAIN="${SMARTDNS_DOMESTIC_PROBE_DOMAIN:-baidu.com}"
+SMARTDNS_ALERT_SUPPRESS="${SMARTDNS_ALERT_SUPPRESS:-3600}"
+SMARTDNS_INIT_SCRIPT="${SMARTDNS_INIT_SCRIPT:-/etc/init.d/smartdns}"
+DNSMASQ_INIT_SCRIPT="${DNSMASQ_INIT_SCRIPT:-/etc/init.d/dnsmasq}"
+SMARTDNS_UCI_CONF="${SMARTDNS_UCI_CONF:-/etc/config/smartdns}"
+SMARTDNS_CONF_DIR="${SMARTDNS_CONF_DIR:-/etc/smartdns}"
+SMARTDNS_RENDERED_CONF="${SMARTDNS_RENDERED_CONF:-/var/etc/smartdns/smartdns.conf}"
+SMARTDNS_CACHE_FILES="${SMARTDNS_CACHE_FILES:-/tmp/cache/smartdns/smartdns.cache /etc/smartdns/smartdns.cache}"
+SMARTDNS_STATE_DIR="${SMARTDNS_STATE_DIR:-/run/surflare/smartdns}"
+SMARTDNS_PROC_ROOT="${SMARTDNS_PROC_ROOT:-/proc}"
+SMARTDNS_MISS_THRESHOLD="${SMARTDNS_MISS_THRESHOLD:-2}"
+SMARTDNS_RECOVERY_MAX="${SMARTDNS_RECOVERY_MAX:-3}"
+SMARTDNS_RECOVERY_WINDOW="${SMARTDNS_RECOVERY_WINDOW:-600}"
+SMARTDNS_INIT_TIMEOUT="${SMARTDNS_INIT_TIMEOUT:-15}"
+DNSMASQ_INIT_TIMEOUT="${DNSMASQ_INIT_TIMEOUT:-10}"
+SMARTDNS_SETTLE_TRIES="${SMARTDNS_SETTLE_TRIES:-15}"
+SMARTDNS_SETTLE_SLEEP="${SMARTDNS_SETTLE_SLEEP:-0.2}"
+SMARTDNS_SETTLE_MAX_S="${SMARTDNS_SETTLE_MAX_S:-4}"
 MIN_RELAY_CONNS=2                     # minimum connections to classify an IP as relay (vs DNS/proxied noise)
 _diag_server_ips=""                   # space-separated VPN relay IPs (filtered by MIN_RELAY_CONNS)
 _diag_connect_time=0                  # epoch seconds of last successful connect
@@ -194,6 +310,12 @@ TRANSIT_GRACE_TTL=300                 # seconds to honor transit grace before ex
 SPEED_PROBE_TIMEOUT=90                # seconds for `surflare nodes --speed` before falling back to legacy rotation
 SPEED_PROBE_ENABLED=1                 # gate: live node-relay rating filter on rotation (0 = legacy sequential)
 EVENT_LOG="/var/log/surflare_events.jsonl"
+DIAG_STATE_FILE="${DIAG_STATE_FILE:-/var/log/surflare/diag_state.json}"
+FIRST_FAULT_DIR="${FIRST_FAULT_DIR:-/var/log/surflare/first-fault}"
+FIRST_FAULT_RETENTION_S="${FIRST_FAULT_RETENTION_S:-86400}"
+FIRST_FAULT_MAX_RECORDS="${FIRST_FAULT_MAX_RECORDS:-10}"
+FIRST_FAULT_LEDGER_MAX_LINES="${FIRST_FAULT_LEDGER_MAX_LINES:-200}"
+_zoro_polled_this_cycle=0
 # Auto-detect WiFi interface; fallback to wlp9s0f0 if iw is unavailable
 WIFI_INTERFACE=$(iw dev 2>/dev/null | awk '/Interface/{print $2; exit}')
 [ -z "$WIFI_INTERFACE" ] && WIFI_INTERFACE=""
@@ -239,7 +361,7 @@ if [ "${_SOURCE_ONLY:-0}" -ne 1 ] && [ "$EUID" -ne 0 ]; then
 	exit 1
 fi
 
-umask 0177
+umask 0077
 # Restrict new file permissions to 600 (root-only) -- prevents non-root users from
 # opening the lock file for reading and holding flock to block reconnects
 
@@ -261,12 +383,28 @@ else
 # which is exactly when a dependency is likely to be gone; it needs nft and ip
 # and nothing else, so it is not gated here.
 if [ "${1:-}" != "--teardown" ]; then
-	for cmd in curl killall pgrep flock timeout surflare surflare-proxy python3 ss jq; do
-		if ! command -v "$cmd" >/dev/null 2>&1; then
-			echo "<3>surflare_watchdog: missing dependency: ${cmd}, exiting" >/dev/kmsg
-			exit 1
+		if [ "${1:-}" != "--teardown-all" ] && [ "${1:-}" != "--retire-session" ]; then
+			if [ "${SESSION_MODE:-surflare}" = "unknown" ]; then
+				echo "<3>surflare_watchdog: invalid SESSION_MODE in ${MODE_CONF}, refusing to start" >/dev/kmsg 2>/dev/null || true
+				echo "surflare_watchdog: invalid SESSION_MODE in ${MODE_CONF}, refusing to start" >&2
+				exit 1
+			fi
+			if _session_mode_is_retired; then
+				for cmd in curl killall pgrep flock timeout python3 ss jq nft ip; do
+					if ! command -v "$cmd" >/dev/null 2>&1; then
+						echo "<3>surflare_watchdog: missing dependency: ${cmd}, exiting" >/dev/kmsg
+						exit 1
+					fi
+				done
+			else
+				for cmd in curl killall pgrep flock timeout surflare surflare-proxy python3 ss jq; do
+					if ! command -v "$cmd" >/dev/null 2>&1; then
+						echo "<3>surflare_watchdog: missing dependency: ${cmd}, exiting" >/dev/kmsg
+						exit 1
+					fi
+				done
+			fi
 		fi
-	done
 fi
 
 # Singleton enforcement: prevent multiple watchdog instances.
@@ -281,7 +419,9 @@ _enforce_singleton() {
 	# --teardown is asked for by the init script's stop path and by deadman
 	# while the daemon is still alive and holding this lock; refusing it here
 	# would make the request impossible.
-	[ "${1:-}" = "--teardown" ] && return 0
+	case "${1:-}" in
+	--teardown | --teardown-all) return 0 ;;
+	esac
 	local lock="${_SINGLETON_LOCK:-/run/surflare_watchdog.singleton.lock}"
 	local pidfile="${_SINGLETON_PIDFILE:-/run/surflare_watchdog.pid}"
 	# A failed open is not a held lock: filing both under "another instance is
@@ -351,6 +491,7 @@ log() {
 	echo "<6>surflare_watchdog: $*" >/dev/kmsg
 }
 
+
 # Read a prefix list and emit only entries that are a bare address or CIDR.
 # Two reasons this is not cosmetic: the lists are downloaded from remote
 # origins, so their text must never reach nft's parser as syntax; and nft
@@ -367,8 +508,9 @@ _filter_prefixes() {
 	# whole element batch over any one of them -- which silently skips the CN
 	# bypass for that refresh.  python3 is already a dependency of this
 	# script and ipaddress applies the same grammar nft does.
-	if [ "$fam" = "6" ] && command -v python3 >/dev/null 2>&1; then
-		kept=$(printf '%s\n' "$entries" | python3 -c '
+	if [ "$fam" = "6" ]; then
+		if command -v python3 >/dev/null 2>&1; then
+			kept=$(printf '%s\n' "$entries" | python3 -c '
 import ipaddress, sys
 out = []
 for line in sys.stdin:
@@ -383,22 +525,83 @@ for line in sys.stdin:
         out.append(s)
 sys.stdout.write(",".join(out))
 ')
+		else
+			kept=$(printf '%s\n' "$entries" | awk '
+				function valid_v4(ip,    a, n, k, v) {
+					n = split(ip, a, ".")
+					if (n != 4) return 0
+					for (k = 1; k <= 4; k++) {
+						if (a[k] !~ /^[0-9]+$/) return 0
+						if (length(a[k]) > 1 && substr(a[k], 1, 1) == "0") return 0
+						v = a[k] + 0
+						if (v < 0 || v > 255) return 0
+					}
+					return 1
+				}
+				function valid_v6(ip,    tmp, dc, parts, np, left, right, nl, nr, k, has_v4) {
+					if (ip !~ /^[0-9a-fA-F:.]+$/ || index(ip, ":") == 0) return 0
+					if (index(ip, ":::") > 0) return 0
+					tmp = ip
+					dc = gsub(/::/, "::", tmp)
+					if (dc > 1) return 0
+					has_v4 = (index(ip, ".") > 0)
+					if (dc == 1) {
+						np = split(ip, parts, "::")
+						nl = (parts[1] == "") ? 0 : split(parts[1], left, ":")
+						nr = (parts[2] == "") ? 0 : split(parts[2], right, ":")
+						if (parts[1] != "" && (parts[1] ~ /^:/ || parts[1] ~ /:$/)) return 0
+						if (parts[2] != "" && (parts[2] ~ /^:/ || parts[2] ~ /:$/)) return 0
+						for (k = 1; k <= nl; k++) {
+							if (left[k] !~ /^[0-9a-fA-F]+$/ || length(left[k]) > 4) return 0
+						}
+						for (k = 1; k <= nr; k++) {
+							if (has_v4 && k == nr) {
+								if (!valid_v4(right[k])) return 0
+							} else {
+								if (right[k] !~ /^[0-9a-fA-F]+$/ || length(right[k]) > 4) return 0
+							}
+						}
+						return (nl + nr + (has_v4 ? 1 : 0) <= 7)
+					}
+					if (ip ~ /^:/ || ip ~ /:$/) return 0
+					np = split(ip, left, ":")
+					if (has_v4) {
+						if (np != 7 || !valid_v4(left[7])) return 0
+						for (k = 1; k <= 6; k++) {
+							if (left[k] !~ /^[0-9a-fA-F]+$/ || length(left[k]) > 4) return 0
+						}
+						return 1
+					}
+					if (np != 8) return 0
+					for (k = 1; k <= 8; k++) {
+						if (left[k] !~ /^[0-9a-fA-F]+$/ || length(left[k]) > 4) return 0
+					}
+					return 1
+				}
+				function valid_v6_cidr(s,    n, p, addr, plen) {
+					n = split(s, p, "/")
+					if (n == 1) return valid_v6(s)
+					if (n != 2) return 0
+					addr = p[1]; plen = p[2]
+					if (plen !~ /^(12[0-8]|1[01][0-9]|[1-9]?[0-9])$/) return 0
+					return valid_v6(addr)
+				}
+				valid_v6_cidr($0) {
+					printf "%s%s", (c++ ? "," : ""), $0
+				}
+			')
+		fi
 		kept_n=$(printf '%s' "$kept" | tr ',' '\n' | grep -c .)
 		total_n=$(printf '%s\n' "$entries" | grep -c .)
 		dropped=$(( total_n - kept_n ))
-		[ "$dropped" -gt 0 ] && \
-			log "WARN: ${f}: dropped ${dropped} entries that are not valid prefixes"
+		[ "$dropped" -gt 0 ] && log "WARN: ${f}: dropped ${dropped} entries that are not valid prefixes"
 		printf '%s' "$kept"
 		return 0
 	fi
-	case "$fam" in
-	4) pat='^((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(/(3[0-2]|[12]?[0-9]))?$' ;;
-	6) pat='^[0-9A-Fa-f:]*:[0-9A-Fa-f:.]*(/(12[0-8]|[0-9]{1,2}))?$' ;;
-	*) return 0 ;;
-	esac
+	[ "$fam" = "4" ] || return 0
+	pat='^((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(/(3[0-2]|[12]?[0-9]))?$'
 	dropped=$(printf '%s\n' "$entries" | grep -vcE "$pat")
-	[ "${dropped:-0}" -gt 0 ] && \
-		log "WARN: ${f}: dropped ${dropped} entries that are not valid prefixes"
+	[ "${dropped:-0}" -gt 0 ] && log "WARN: ${f}: dropped ${dropped} entries that are not valid prefixes"
 	printf '%s\n' "$entries" | grep -E "$pat" | paste -sd, -
 }
 
@@ -473,6 +676,40 @@ _ALERT_BRIDGE_URL="http://192.168.100.10:8377/alert"
 _ALERT_BRIDGE_TIMEOUT=5
 _ALERT_BRIDGE_TOKEN_FILE="/root/.surflare-bridge-token"
 
+_json_escape_str() {
+	local _raw="${1:-}" _single_line="${2:-0}"
+	printf '%s' "$_raw" | LC_ALL=C awk -v sl="$_single_line" '
+		BEGIN { first = 1 }
+		{
+			gsub(/\r/, "")
+			gsub(/\\/, "&&")
+			gsub(/"/, "\\\"")
+			gsub(/\t/, " ")
+			gsub(/[\001-\037]/, " ")
+			if (!first) {
+				printf "%s", (sl ? " " : "\\n")
+			}
+			first = 0
+			printf "%s", $0
+		}
+	'
+}
+
+# _flock_wait_fd: BusyBox-compatible bounded exclusive lock on open fd $1.
+# OpenWrt ships BusyBox flock (supports -sxun only; rejects util-linux -w).
+_flock_wait_fd() {
+	local _fd="$1" _max="${2:-${_FLOCK_WAIT_TICKS:-40}}" _t=0
+	while ! flock -n "$_fd" 2>/dev/null; do
+		_t=$((_t + 1))
+		[ "$_t" -ge "$_max" ] && return 1
+		if ! sleep 0.05 2>/dev/null; then
+			sleep 1 2>/dev/null || return 1
+			_t=$((_t + 19))
+		fi
+	done
+	return 0
+}
+
 # _deliver_alert: send notification via X500 bridge first, Server Chan fallback.
 # No rate limiting, no backgrounding -- caller decides both.
 # Called by _send_alert (rate-limited, backgrounded) and _send_diagnosis_alert
@@ -483,31 +720,47 @@ _deliver_alert() {
 	local _body="${2:-}"
 	local _sc_fallback="${3:-yes}"
 	local _class="${4:-}"
-	local _conf="/etc/surflare/wechat.conf"
+	local _conf="${ALERT_WECHAT_CONF:-/etc/surflare/wechat.conf}"
+	local _bridge_url="${ALERT_BRIDGE_URL:-${_ALERT_BRIDGE_URL:-http://192.168.100.10:8377/alert}}"
+	local _bridge_timeout="${ALERT_BRIDGE_TIMEOUT:-${_ALERT_BRIDGE_TIMEOUT:-5}}"
+	local _bridge_token_file="${ALERT_BRIDGE_TOKEN_FILE:-${_ALERT_BRIDGE_TOKEN_FILE:-/root/.surflare-bridge-token}}"
+	local _sc_file="${SERVERCHAN_COUNT_FILE:-/run/surflare_serverchan_count}"
+	while [ "$_sc_file" != "/" ] && [ "${_sc_file%/}" != "$_sc_file" ]; do
+		_sc_file="${_sc_file%/}"
+	done
+	local _sc_url_base="${SERVERCHAN_URL_BASE:-https://sctapi.ftqq.com}"
+	local _sc_timeout="${SERVERCHAN_TIMEOUT:-10}"
 	local _sendkey
 
-	local _j_title _j_body _j_class _bridge_rc _bridge_token _class_json
-	_j_title=$(printf '%s' "$_title" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr '\t\n' ' ')
-	_j_body=$(printf '%s' "$_body" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr '\t\n' ' ')
+	local _j_title _j_body _j_class _bridge_rc _bridge_token _bridge_resp _class_json
+	_j_title=$(_json_escape_str "$_title" 1)
+	_j_body=$(_json_escape_str "$_body" 0)
 
 	_bridge_token=""
-	[ -f "$_ALERT_BRIDGE_TOKEN_FILE" ] && \
-		_bridge_token=$(cat "$_ALERT_BRIDGE_TOKEN_FILE" | tr -d '\r\n')
+	[ -f "$_bridge_token_file" ] &&
+		_bridge_token=$(tr -d '\r\n' <"$_bridge_token_file" 2>/dev/null)
 
 	_class_json=""
 	if [ -n "$_class" ]; then
-		_j_class=$(printf '%s' "$_class" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr '\t\n' ' ')
+		_j_class=$(_json_escape_str "$_class" 1)
 		_class_json=",\"class\":\"${_j_class}\""
 	fi
 
 	_bridge_rc=0
+	_bridge_resp=""
 	if [ -n "$_bridge_token" ]; then
-		curl -sf --max-time "$_ALERT_BRIDGE_TIMEOUT" \
-			-X POST "$_ALERT_BRIDGE_URL" \
+		_bridge_resp=$(curl -sSf --noproxy '*' --max-time "$_bridge_timeout" \
+			-X POST "$_bridge_url" \
 			-H 'Content-Type: application/json' \
 			-H "X-Bridge-Token: ${_bridge_token}" \
 			-d "{\"title\":\"${_j_title}\",\"body\":\"${_j_body}\"${_class_json}}" \
-			>/dev/null 2>&1 || _bridge_rc=$?
+			2>/dev/null) || _bridge_rc=$?
+		if [ "$_bridge_rc" -eq 0 ]; then
+			if [ -z "$_bridge_resp" ] || ! printf '%s' "$_bridge_resp" | grep -qE '"status"[[:space:]]*:[[:space:]]*"(ok|suppressed|deduped)"'; then
+				log "WARN: bridge returned unexpected or empty payload"
+				_bridge_rc=1
+			fi
+		fi
 	else
 		log "WARN: bridge token missing, skipping bridge"
 		_bridge_rc=1
@@ -519,12 +772,9 @@ _deliver_alert() {
 	fi
 
 	# ServerChan fallback only for alerts worth a page (real outages: fw4 DOWN,
-	# diagnosis that persisted past grace).  Self-healing events (reconnecting,
-	# storm cooldown, fw4 auto-recovered, LLM analysis follow-up) pass
-	# _sc_fallback=no so a bridge outage does not spam ServerChan -- when the
-	# bridge is up iLink already delivers them, and when it is down the event
-	# is not worth a standalone page.  Only an explicit "no" disables fallback;
-	# any other value (typo, empty) defaults to sending, never silently dropping.
+	# diagnosis that persisted past grace).  Self-healing events pass
+	# _sc_fallback=no so a bridge outage does not spam ServerChan. Only an
+	# explicit "no" disables fallback; any other value defaults to sending.
 	if [ "$_sc_fallback" = "no" ]; then
 		log "ServerChan fallback disabled (bridge failed): ${_title}"
 		return 1
@@ -532,37 +782,135 @@ _deliver_alert() {
 
 	# Server Chan fallback (WAN, CN direct) with daily cap.
 	# Prevents quota exhaustion when bridge is down for extended periods.
-	[ -f "$_conf" ] || { log "WARN: alert skipped, bridge failed + $_conf not found"; return 1; }
+	[ -f "$_conf" ] || {
+		log "WARN: alert skipped, bridge failed + $_conf not found"
+		return 1
+	}
 	_sendkey=$(grep -m1 '^SENDKEY=' "$_conf" | cut -d= -f2- | tr -d '"\r ')
-	[ -n "$_sendkey" ] || { log "WARN: alert skipped, bridge failed + SENDKEY empty"; return 1; }
+	[ -n "$_sendkey" ] || {
+		log "WARN: alert skipped, bridge failed + SENDKEY empty"
+		return 1
+	}
 
 	local _sc_cap="${SERVERCHAN_DAILY_CAP:-3}"
-	local _sc_file="/run/surflare_serverchan_count"
-	local _sc_count=0 _sc_date="" _sc_today
+	_norm_uint _sc_cap "$_sc_cap" 3
+	local _sc_today _sc_count=0 _sc_date="" _sc_reserved=0 _sc_res_rc=0 _sc_dir
 	_sc_today=$(date +%Y-%m-%d)
-	if [ -f "$_sc_file" ]; then
-		read -r _sc_count _sc_date < "$_sc_file" 2>/dev/null || { _sc_count=0; _sc_date=""; }
+	_sc_dir=$(dirname "$_sc_file")
+	[ -d "$_sc_dir" ] || { mkdir -p "$_sc_dir" 2>/dev/null && chmod 0700 "$_sc_dir" 2>/dev/null; } || true
+
+	local _sc_lock="${_sc_file}.lock"
+	if [ ! -L "$_sc_file" ] && [ ! -L "$_sc_lock" ] && command -v flock >/dev/null 2>&1; then
+		_sc_count=$(
+			(
+				umask 0077
+				if ! { exec 6>>"$_sc_lock"; } 2>/dev/null; then
+					exit 3
+				fi
+				_flock_wait_fd 6 || exit 3
+				_c=0
+				_d=""
+				if [ -f "$_sc_file" ]; then
+					read -r _c _d <"$_sc_file" 2>/dev/null || {
+						_c=0
+						_d=""
+					}
+				fi
+				_norm_uint _c "$_c" 0
+				[ "$_d" != "$_sc_today" ] && _c=0
+				if [ "$_sc_cap" -gt 0 ] && [ "$_c" -ge "$_sc_cap" ]; then
+					printf '%s\n' "$_c"
+					exit 2
+				fi
+				_next=$((_c + 1))
+				_tmp="${_sc_file}.tmp.$$"
+				if printf '%s %s\n' "$_next" "$_sc_today" >"$_tmp" 2>/dev/null && mv -f "$_tmp" "$_sc_file" 2>/dev/null; then
+					chmod 600 "$_sc_file" 2>/dev/null || true
+					printf '%s\n' "$_next"
+					exit 0
+				fi
+				rm -f "$_tmp" 2>/dev/null || true
+				exit 3
+			) 9>&- 200>&-
+		) || _sc_res_rc=$?
+		case "$_sc_res_rc" in
+		0) _sc_reserved=1 ;;
+		2)
+			log "WARN: Server Chan daily cap reached (${_sc_count}/${_sc_cap}), skipping: ${_title}"
+			return 1
+			;;
+		*)
+			log "WARN: Server Chan counter lock unavailable; enforcing best-effort cap check"
+			;;
+		esac
 	fi
-	[ "$_sc_date" != "$_sc_today" ] && _sc_count=0
-	if [ "${_sc_cap:-0}" -gt 0 ] 2>/dev/null && [ "$_sc_count" -ge "$_sc_cap" ]; then
-		log "WARN: Server Chan daily cap reached (${_sc_count}/${_sc_cap}), skipping: ${_title}"
-		return 1
+	if [ "$_sc_reserved" -eq 0 ]; then
+		if [ -f "$_sc_file" ] && [ ! -L "$_sc_file" ]; then
+			read -r _sc_count _sc_date <"$_sc_file" 2>/dev/null || {
+				_sc_count=0
+				_sc_date=""
+			}
+		fi
+		_norm_uint _sc_count "$_sc_count" 0
+		[ "$_sc_date" != "$_sc_today" ] && _sc_count=0
+		if [ "$_sc_cap" -gt 0 ] && [ "$_sc_count" -ge "$_sc_cap" ]; then
+			log "WARN: Server Chan daily cap reached (${_sc_count}/${_sc_cap}), skipping: ${_title}"
+			return 1
+		fi
+		_sc_count=$((_sc_count + 1))
 	fi
 
-	if curl -sSf --noproxy '*' \
-		--max-time 10 \
+	local _sc_resp="" _sc_rc=0
+	_sc_resp=$(curl -sSf --noproxy '*' \
+		--max-time "$_sc_timeout" \
 		--data-urlencode "title=${_title}" \
 		--data-urlencode "desp=${_body}" \
-		"https://sctapi.ftqq.com/${_sendkey}.send" \
-		>/dev/null 2>&1; then
-		_sc_count=$((_sc_count + 1))
-		echo "$_sc_count $_sc_today" > "$_sc_file" 2>/dev/null
+		"${_sc_url_base%/}/${_sendkey}.send" \
+		2>/dev/null) || _sc_rc=$?
+	if [ "$_sc_rc" -eq 0 ]; then
+		if [ -z "$_sc_resp" ] || printf '%s' "$_sc_resp" | grep -qiE '<html|<title|"code"[[:space:]]*:[[:space:]]*-?[1-9][0-9]*|"errno"[[:space:]]*:[[:space:]]*-?[1-9][0-9]*' || ! printf '%s' "$_sc_resp" | grep -qE '"(code|errno)"[[:space:]]*:[[:space:]]*0([^0-9]|$)'; then
+			log "WARN: Server Chan returned error or unexpected payload: ${_title}"
+			_sc_rc=1
+		fi
+	fi
+	if [ "$_sc_rc" -eq 0 ]; then
+		if [ "$_sc_reserved" -eq 0 ] && [ ! -L "$_sc_file" ]; then
+			(
+				umask 0077
+				_tmp="${_sc_file}.tmp.$$"
+				printf '%s %s\n' "$_sc_count" "$_sc_today" >"$_tmp" 2>/dev/null && mv -f "$_tmp" "$_sc_file" 2>/dev/null || rm -f "$_tmp" 2>/dev/null || true
+			) 9>&- 200>&-
+		fi
 		log "Alert sent via Server Chan (bridge fallback, ${_sc_count}/${_sc_cap} today): ${_title}"
 		return 0
-	else
-		log "WARN: alert delivery failed (bridge + Server Chan): ${_title}"
-		return 1
 	fi
+	if [ "$_sc_reserved" -eq 1 ] && [ ! -L "$_sc_file" ] && [ ! -L "$_sc_lock" ]; then
+		(
+			umask 0077
+			exec 6>>"$_sc_lock" 2>/dev/null || exit 0
+			_flock_wait_fd 6 || exit 0
+			_c=0
+			_d=""
+			if [ -f "$_sc_file" ]; then
+				read -r _c _d <"$_sc_file" 2>/dev/null || {
+					_c=0
+					_d=""
+				}
+			fi
+			_norm_uint _c "$_c" 0
+			if [ "$_d" = "$_sc_today" ] && [ "$_c" -gt 0 ]; then
+				_prev=$((_c - 1))
+				_tmp="${_sc_file}.tmp.$$"
+				if printf '%s %s\n' "$_prev" "$_sc_today" >"$_tmp" 2>/dev/null && mv -f "$_tmp" "$_sc_file" 2>/dev/null; then
+					chmod 600 "$_sc_file" 2>/dev/null || true
+				else
+					rm -f "$_tmp" 2>/dev/null || true
+				fi
+			fi
+		) 9>&- 200>&-
+	fi
+	log "WARN: alert delivery failed (bridge + Server Chan): ${_title}"
+	return 1
 }
 
 # _send_alert: rate-limited wrapper around _deliver_alert.
@@ -613,54 +961,1020 @@ _send_alert() {
 	( _deliver_alert "$_title" "$_body" "$_sc_fallback" "$_class" ) 9>&- 200>&- &
 }
 
+# List live SmartDNS daemon "<pid>:<start_ticks>" identities from procfs.
+# Separates process liveness from lookup progress while excluding shells,
+# init scripts, and watchdog children. Matches both direct smartdns binaries
+# and the nightly musl loader wrapper (comm=ld-linux.so).
+_smartdns_live_identities() {
+	local _proc_root="${SMARTDNS_PROC_ROOT:-/proc}"
+	local _self_pid="${BASHPID:-$$}"
+	local _pdir _pid _stat _rest _state _ticks _matched _idx _arg _base
+	local -a _argv _fields _out=()
+
+	[ -d "$_proc_root" ] || return 1
+	for _pdir in "$_proc_root"/[0-9]*; do
+		[ -r "$_pdir/cmdline" ] || continue
+		[ -r "$_pdir/stat" ] || continue
+		_pid="${_pdir##*/}"
+		case "$_pid" in
+		'' | *[!0-9]*) continue ;;
+		esac
+		[ "$_pid" -le 1 ] && continue
+		[ "$_pid" = "$$" ] && continue
+		[ "$_pid" = "$_self_pid" ] && continue
+
+		_argv=()
+		{ mapfile -d '' -t _argv <"$_pdir/cmdline"; } 2>/dev/null || continue
+		[ "${#_argv[@]}" -gt 0 ] || continue
+		_matched=0
+		_base="${_argv[0]##*/}"
+		case "$_base" in
+		smartdns | smartdns.real)
+			_matched=1
+			;;
+		ld-linux*.so* | ld-musl*.so* | libc.so*)
+			_idx=1
+			while [ "$_idx" -lt "${#_argv[@]}" ] && [ "$_idx" -le 4 ]; do
+				_arg="${_argv[$_idx]}"
+				case "$_arg" in
+				'') ;;
+				-*)
+					case "$_arg" in
+					--library-path | --argv0 | --preload) _idx=$((_idx + 1)) ;;
+					esac
+					;;
+				*)
+					case "${_arg##*/}" in
+					smartdns | smartdns.real) _matched=1 ;;
+					esac
+					break
+					;;
+				esac
+				_idx=$((_idx + 1))
+			done
+			;;
+		esac
+		[ "$_matched" -eq 1 ] || continue
+
+		{ IFS= read -r _stat <"$_pdir/stat"; } 2>/dev/null || continue
+		case "$_stat" in
+		*") "*) _rest="${_stat##*) }" ;;
+		*) continue ;;
+		esac
+		read -r -a _fields <<<"$_rest"
+		_state="${_fields[0]:-}"
+		case "$_state" in
+		'' | Z | X | x) continue ;;
+		esac
+		_ticks="${_fields[19]:-}"
+		case "$_ticks" in
+		'' | *[!0-9]*) continue ;;
+		esac
+		_out+=("${_pid}:${_ticks}")
+	done
+
+	[ "${#_out[@]}" -gt 0 ] || return 1
+	printf '%s\n' "${_out[@]}" | LC_ALL=C sort -n -t: -k1,1 | tr '\n' ' ' | sed 's/[[:space:]]*$//'
+	printf '\n'
+	return 0
+}
+
+# Verify a PID still refers to the recorded SmartDNS process instance.
+_smartdns_pid_still_matches() {
+	local _target_pid="${1:-}" _expected_ticks="${2:-}"
+	local _cur_ids _entry
+	case "$_target_pid" in
+	'' | *[!0-9]*) return 1 ;;
+	esac
+	case "$_expected_ticks" in
+	'' | *[!0-9]*) return 1 ;;
+	esac
+	[ "$_target_pid" -gt 1 ] || return 1
+	_cur_ids=$(_smartdns_live_identities || true)
+	for _entry in $_cur_ids; do
+		if [ "$_entry" = "${_target_pid}:${_expected_ticks}" ]; then
+			return 0
+		fi
+	done
+	return 1
+}
+
+# Probe SmartDNS directly on loopback :6053 (never local :53 where tproxy/Xray
+# transparent UDP takeover applies). Returns 0 on valid resolved A answer,
+# 1 on timeout/socket/id/question mismatch, 2 on DNS error/TC/malformed/no A,
+# 3 on invalid or refused port/domain.
+# shellcheck disable=SC2120  # optional args allow both parameterized and zero-arg calls
+_smartdns_probe() {
+	local _port="${SMARTDNS_PORT:-6053}"
+	local _domain="${SMARTDNS_PROBE_DOMAIN:-baidu.com}"
+	local _mode="${3:-}"
+	[ "$#" -ge 1 ] && _port="$1"
+	[ "$#" -ge 2 ] && _domain="$2"
+	case "$_port" in
+	'' | *[!0-9]*) return 3 ;;
+	esac
+	if [ -z "$_domain" ] || [ "$_port" -lt 1 ] || [ "$_port" -gt 65535 ] || [ "$_port" -eq 53 ]; then
+		log "WARN: refusing SmartDNS probe on invalid or port-53 target (${_port})"
+		return 3
+	fi
+	timeout -k 1 3 python3 - "$_port" "$_domain" "$_mode" <<'PY'
+import os
+import socket
+import struct
+import sys
+
+qname = sys.argv[2].strip().rstrip(".")
+if not qname or len(qname) > 253:
+    sys.exit(3)
+qbuf = bytearray()
+for label in qname.split("."):
+    try:
+        raw_lbl = label.encode("ascii", errors="strict") if label else b""
+    except UnicodeEncodeError:
+        sys.exit(3)
+    if not raw_lbl or len(raw_lbl) > 63:
+        sys.exit(3)
+    qbuf.append(len(raw_lbl))
+    qbuf.extend(raw_lbl)
+qbuf.append(0)
+if len(sys.argv) > 3 and sys.argv[3] == "--validate":
+    sys.exit(0)
+question = bytes(qbuf) + b"\x00\x01\x00\x01"
+
+ident = os.urandom(2)
+query = ident + struct.pack(">5H", 0x0100, 1, 0, 0, 0) + question
+try:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.settimeout(2)
+        sock.connect(("127.0.0.1", int(sys.argv[1])))
+        sock.send(query)
+        reply = sock.recv(4096)
+except OSError:
+    sys.exit(1)
+
+end = 12 + len(question)
+if len(reply) < end or reply[:2] != ident or reply[12:end].lower() != question.lower():
+    sys.exit(1)
+flags, questions, answers = struct.unpack_from(">3H", reply, 2)
+if flags & 0xf800 != 0x8000 or questions != 1:
+    sys.exit(1)
+if flags & 0x020f or not answers:
+    sys.exit(2)
+
+names = {}
+
+
+def read_name(pos, limit):
+    labels = []
+    offsets = []
+    while True:
+        if pos >= limit:
+            raise ValueError("incomplete name")
+        start = pos
+        size = reply[pos]
+        pos += 1
+        if size & 0xc0 == 0xc0:
+            if pos >= limit:
+                raise ValueError("incomplete pointer")
+            target = ((size & 0x3f) << 8) | reply[pos]
+            if target >= start or target not in names:
+                raise ValueError("pointer is not a prior name boundary")
+            offsets.append((start, len(labels)))
+            labels.extend(names[target])
+            pos += 1
+            break
+        if size > 63 or pos + size > limit:
+            raise ValueError("invalid label")
+        offsets.append((start, len(labels)))
+        if not size:
+            break
+        labels.append(reply[pos:pos + size].lower())
+        pos += size
+    if sum(len(label) + 1 for label in labels) + 1 > 255:
+        raise ValueError("expanded name too long")
+    name = tuple(labels)
+    for offset, index in offsets:
+        names[offset] = name[index:]
+    return name, pos
+
+
+try:
+    queried, question_end = read_name(12, end - 4)
+    if question_end != end - 4:
+        raise ValueError("invalid question name")
+    pos = end
+    addresses = set()
+    aliases = {}
+    for _ in range(answers):
+        owner, pos = read_name(pos, len(reply))
+        if pos + 10 > len(reply):
+            raise ValueError("incomplete record header")
+        kind, cls, _, size = struct.unpack_from(">HHIH", reply, pos)
+        pos += 10
+        data_end = pos + size
+        if data_end > len(reply):
+            raise ValueError("incomplete record data")
+        if cls == 1 and kind == 1:
+            if size != 4:
+                raise ValueError("invalid A record size")
+            addresses.add(owner)
+        elif cls == 1 and kind == 5:
+            target, target_end = read_name(pos, data_end)
+            if target_end != data_end:
+                raise ValueError("trailing CNAME data")
+            if owner in aliases and aliases[owner] != target:
+                raise ValueError("conflicting CNAME targets")
+            aliases[owner] = target
+        pos = data_end
+    if addresses.intersection(aliases):
+        raise ValueError("CNAME owner also has an A record")
+    current = queried
+    seen = set()
+    while current in aliases:
+        if current in seen:
+            raise ValueError("CNAME cycle")
+        seen.add(current)
+        current = aliases[current]
+except ValueError:
+    sys.exit(2)
+sys.exit(0 if current in addresses else 2)
+PY
+}
+
+# Probe SmartDNS primary target, falling back to the domestic anchor domain
+# during tunnel outages so foreign-domain failures do not bounce healthy SmartDNS.
+_smartdns_probe_with_fallback() {
+	local _vpn_health="${1:-unknown}"
+	local _rc=0 _dom_fb
+	_SMARTDNS_USED_DOMESTIC_FB=0
+	_smartdns_probe "${SMARTDNS_PORT:-6053}" "${SMARTDNS_PROBE_DOMAIN:-baidu.com}" >/dev/null 2>&1 || _rc=$?
+	if [ "$_rc" -eq 0 ] || [ "$_rc" -eq 3 ]; then
+		return "$_rc"
+	fi
+	case "$_vpn_health" in
+	LOCAL_FAIL | TCP_BLOCK | CN | PROXY_BROKEN | timeout)
+		_dom_fb="${SMARTDNS_DOMESTIC_PROBE_DOMAIN:-baidu.com}"
+		if [ "${SMARTDNS_PROBE_DOMAIN:-baidu.com}" != "$_dom_fb" ] &&
+			_smartdns_probe "${SMARTDNS_PORT:-6053}" "$_dom_fb" >/dev/null 2>&1; then
+			_SMARTDNS_USED_DOMESTIC_FB=1
+			return 0
+		fi
+		;;
+	esac
+	return "$_rc"
+}
+
+# Snapshot, verify, restore, and record SmartDNS recovery state across the
+# actual OpenWrt procd paths (/etc/config/smartdns, /etc/smartdns/*, and
+# /var/etc/smartdns/smartdns.conf). Uses explicit chmod to remain safe under
+# watchdog umask 0177.
+_smartdns_config_ctl() {
+	local _action="${1:-status}"
+	[ "$#" -ge 1 ] && shift
+	python3 - "$_action" \
+		"${SMARTDNS_STATE_DIR:-/run/surflare/smartdns}" \
+		"${SMARTDNS_UCI_CONF:-/etc/config/smartdns}" \
+		"${SMARTDNS_CONF_DIR:-/etc/smartdns}" \
+		"${SMARTDNS_RENDERED_CONF:-/var/etc/smartdns/smartdns.conf}" \
+		"$@" <<'PY'
+import hashlib
+import io
+import json
+import os
+import re
+import shutil
+import stat
+import sys
+import tarfile
+
+MAX_TOTAL_BYTES = 16 * 1024 * 1024
+SKIP_SUFFIXES = (".cache", ".tmp", ".pid", ".log", ".csv", "~", ".bak-smartdns")
+SKIP_PREFIXES = (".#",)
+
+action = sys.argv[1]
+state_dir = sys.argv[2]
+uci_conf = sys.argv[3]
+conf_dir = sys.argv[4]
+rendered_conf = sys.argv[5]
+arg6 = sys.argv[6] if len(sys.argv) > 6 else ""
+arg7 = sys.argv[7] if len(sys.argv) > 7 else ""
+
+meta_path = os.path.join(state_dir, "last-good.json")
+tar_path = os.path.join(state_dir, "last-good.tar.gz")
+ledger_path = os.path.join(state_dir, "recovery-ledger.jsonl")
+
+
+def is_skipped_name(rel_name):
+    base = os.path.basename(rel_name)
+    return ".tmp." in base or any(base.startswith(p) for p in SKIP_PREFIXES) or any(base.endswith(s) for s in SKIP_SUFFIXES)
+
+
+def ensure_dir(path, mode, enforce_leaf=False):
+    if not path or path == "/":
+        return
+    parts = []
+    cur = path
+    while cur and cur != "/" and not os.path.lexists(cur):
+        parts.append(cur)
+        cur = os.path.dirname(cur)
+    for d in reversed(parts):
+        try:
+            os.mkdir(d, mode)
+        except FileExistsError:
+            pass
+        os.chmod(d, mode)
+    if enforce_leaf and os.path.isdir(path) and not os.path.islink(path):
+        os.chmod(path, mode)
+
+
+def atomic_write_bytes(target, data, mode):
+    parent = os.path.dirname(target)
+    if parent:
+        ensure_dir(parent, 0o755)
+    tmp = f"{target}.tmp.{os.getpid()}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    replaced = False
+    try:
+        try:
+            view = memoryview(data)
+            while view:
+                written = os.write(fd, view)
+                view = view[written:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.chmod(tmp, mode)
+        os.replace(tmp, target)
+        replaced = True
+    finally:
+        if not replaced:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def safe_read_reg(path):
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"non-regular file: {path}")
+    with open(path, "rb") as fh:
+        data = fh.read()
+    return data, (st.st_mode & 0o777), st.st_mtime_ns
+
+
+def collect_live():
+    files = {}
+    issues = []
+    total_bytes = 0
+
+    for rel, path in (("uci", uci_conf), ("rendered", rendered_conf)):
+        if os.path.lexists(path):
+            try:
+                data, mode, mtime = safe_read_reg(path)
+                total_bytes += len(data)
+                if total_bytes > MAX_TOTAL_BYTES:
+                    issues.append("config_too_large")
+                    return files, issues
+                files[rel] = (path, data, mode, mtime)
+            except (OSError, ValueError) as exc:
+                issues.append(f"{rel}:{exc}")
+
+    if os.path.isdir(conf_dir) and not os.path.islink(conf_dir):
+        for root, dirs, names in os.walk(conf_dir, topdown=True, followlinks=False):
+            dirs[:] = sorted(d for d in dirs if not os.path.islink(os.path.join(root, d)))
+            for name in sorted(names):
+                full = os.path.join(root, name)
+                rel_sub = os.path.relpath(full, conf_dir).replace(os.sep, "/")
+                if is_skipped_name(rel_sub):
+                    continue
+                if os.path.islink(full):
+                    continue
+                try:
+                    data, mode, mtime = safe_read_reg(full)
+                except (OSError, ValueError) as exc:
+                    issues.append(f"conf/{rel_sub}:{exc}")
+                    continue
+                total_bytes += len(data)
+                if total_bytes > MAX_TOTAL_BYTES:
+                    issues.append("config_too_large")
+                    return files, issues
+                files[f"conf/{rel_sub}"] = (full, data, mode, mtime)
+
+    return files, issues
+
+
+def compute_digest(files):
+    h = hashlib.sha256()
+    for rel in sorted(files):
+        _path, data, mode, _mtime = files[rel]
+        h.update(f"{rel}\0{len(data)}\0{mode}\0".encode("utf-8"))
+        h.update(data)
+    return h.hexdigest()
+
+
+def check_preflight(files, issues):
+    if issues:
+        return False, issues[0]
+    if "uci" not in files:
+        return False, "missing_uci"
+    if "rendered" not in files:
+        return False, "missing_rendered"
+
+    uci_data = files["uci"][1]
+    if not uci_data or b"\x00" in uci_data:
+        return False, "invalid_uci"
+    try:
+        uci_text = uci_data.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        return False, "non_utf8_uci"
+
+    cur_section = ""
+    seen_smartdns = False
+    for raw_line in uci_text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("config "):
+            parts = line.split()
+            cur_section = parts[1].strip("'\"") if len(parts) >= 2 else ""
+            if cur_section == "smartdns":
+                seen_smartdns = True
+            continue
+        if cur_section == "smartdns":
+            m_opt = re.match(
+                r"^option\s+(enabled|port)\s+(?:'([^']*)'|\"([^\"]*)\"|([^\s#]+))(?:\s*(?:#.*)?$)",
+                line,
+            )
+            if m_opt:
+                opt_val = next((v for v in m_opt.groups()[1:] if v is not None), "")
+                if m_opt.group(1) == "enabled" and opt_val == "0":
+                    return False, "uci_disabled"
+                if m_opt.group(1) == "port":
+                    try:
+                        pval = int(opt_val)
+                    except ValueError:
+                        return False, "invalid_uci_port"
+                    if pval < 1 or pval > 65535 or pval == 53:
+                        return False, "invalid_uci_port"
+    if not seen_smartdns:
+        return False, "missing_smartdns_section"
+
+    rend_data = files["rendered"][1]
+    if not rend_data or b"\x00" in rend_data:
+        return False, "invalid_rendered"
+    rend_text = rend_data.decode("utf-8", errors="replace")
+    has_bind = False
+    for raw_line in rend_text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if re.match(r"^(bind|bind-tcp)\s+", line):
+            has_bind = True
+            break
+    if not has_bind:
+        return False, "missing_rendered_bind"
+
+    for rel, (_p, data, _mode, _m) in files.items():
+        if b"\x00" in data:
+            return False, f"nul_in_{rel}"
+    return True, "ok"
+
+
+def load_last_good():
+    if not (os.path.isfile(meta_path) and os.path.isfile(tar_path)):
+        return None, None, "missing_last_good"
+    try:
+        with open(meta_path, "r", encoding="utf-8") as mfh:
+            meta = json.loads(mfh.read())
+        with open(tar_path, "rb") as tfh:
+            tar_bytes = tfh.read()
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None, None, "unreadable_last_good"
+    if not isinstance(meta, dict):
+        return None, None, "invalid_meta"
+    if hashlib.sha256(tar_bytes).hexdigest() != meta.get("tar_sha256"):
+        return None, None, "tar_sha_mismatch"
+    expected_files = meta.get("files")
+    if not isinstance(expected_files, dict) or "uci" not in expected_files or "rendered" not in expected_files:
+        return None, None, "incomplete_meta_files"
+    payloads = {}
+    try:
+        with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:gz") as tf:
+            for member in tf.getmembers():
+                if not member.isreg():
+                    return None, None, "unsafe_tar_member_type"
+                norm = os.path.normpath(member.name)
+                if os.path.isabs(member.name) or norm.startswith("..") or member.name != norm.replace(os.sep, "/"):
+                    return None, None, "unsafe_tar_member_path"
+                fh = tf.extractfile(member)
+                if fh is None:
+                    return None, None, "unreadable_tar_member"
+                payloads[member.name] = fh.read()
+    except tarfile.TarError:
+        return None, None, "corrupt_tar"
+
+    if set(payloads) != set(expected_files):
+        return None, None, "tar_manifest_mismatch"
+    for rel, info in expected_files.items():
+        raw = payloads[rel]
+        if hashlib.sha256(raw).hexdigest() != info.get("sha256"):
+            return None, None, "member_sha_mismatch"
+    return meta, payloads, "ok"
+
+
+if action == "has-last-good":
+    meta, _payloads, msg = load_last_good()
+    print(msg)
+    sys.exit(0 if meta is not None else 1)
+
+if action == "record-ledger":
+    ensure_dir(state_dir, 0o700, enforce_leaf=True)
+    extra = sys.argv[6:]
+    if len(extra) < 10:
+        sys.exit(1)
+    entry = {
+        "ts": int(extra[0]) if extra[0].isdigit() else extra[0],
+        "caller": "observability_loop",
+        "reason": extra[1],
+        "pre_pids": extra[2].split(),
+        "post_pids": extra[3].split(),
+        "sigkill_escalated": extra[4] == "1",
+        "config_restored": extra[5] == "1",
+        "dnsmasq_restarted": extra[6] == "1",
+        "episode_attempt": int(extra[7]) if extra[7].isdigit() else 0,
+        "window_attempts": int(extra[8]) if extra[8].isdigit() else 0,
+        "outcome": extra[9],
+    }
+    rows = []
+    if os.path.isfile(ledger_path):
+        try:
+            with open(ledger_path, "r", encoding="utf-8", errors="replace") as fh:
+                rows = [ln.rstrip("\n") for ln in fh if ln.strip()]
+        except OSError:
+            rows = []
+    rows = rows[-49:]
+    rows.append(json.dumps(entry, sort_keys=True, separators=(",", ":")))
+    atomic_write_bytes(ledger_path, ("\n".join(rows) + "\n").encode("utf-8"), 0o600)
+    sys.exit(0)
+
+if action == "snapshot":
+    files, issues = collect_live()
+    ok, reason = check_preflight(files, issues)
+    if not ok:
+        print(reason)
+        sys.exit(1)
+    proc_tokens = sorted(arg6.split())
+    digest = compute_digest(files)
+    rendered_mtime = files["rendered"][3]
+    src_mtimes = [files[r][3] for r in files if r != "rendered"]
+    if src_mtimes and max(src_mtimes) > rendered_mtime:
+        print("skipped_source_newer_than_rendered")
+        sys.exit(4)
+
+    existing_meta, _p, existing_msg = load_last_good()
+    if existing_meta is not None:
+        if existing_meta.get("verified_proc") == proc_tokens and digest != existing_meta.get("digest"):
+            print("skipped_unloaded_same_proc")
+            sys.exit(4)
+        if digest == existing_meta.get("digest"):
+            if existing_meta.get("verified_proc") != proc_tokens:
+                existing_meta["verified_proc"] = proc_tokens
+                existing_meta["verified_at"] = arg7
+                atomic_write_bytes(meta_path, (json.dumps(existing_meta, indent=2, sort_keys=True) + "\n").encode("utf-8"), 0o600)
+            print("unchanged")
+            sys.exit(0)
+
+    ensure_dir(state_dir, 0o700, enforce_leaf=True)
+    usage = shutil.disk_usage(state_dir)
+    if usage.total > 0 and (usage.used / usage.total) >= 0.85:
+        print("tmpfs_usage_high")
+        sys.exit(1)
+
+    buf = io.BytesIO()
+    file_meta = {}
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for rel in sorted(files):
+            _path, data, mode, _mtime = files[rel]
+            ti = tarfile.TarInfo(rel)
+            ti.size = len(data)
+            ti.mode = mode
+            ti.uid = 0
+            ti.gid = 0
+            ti.mtime = 0
+            tf.addfile(ti, io.BytesIO(data))
+            file_meta[rel] = {
+                "sha256": hashlib.sha256(data).hexdigest(),
+                "mode": mode,
+                "size": len(data),
+            }
+    tar_bytes = buf.getvalue()
+    meta_out = {
+        "digest": digest,
+        "tar_sha256": hashlib.sha256(tar_bytes).hexdigest(),
+        "verified_proc": proc_tokens,
+        "verified_at": arg7,
+        "files": file_meta,
+    }
+    atomic_write_bytes(tar_path, tar_bytes, 0o600)
+    atomic_write_bytes(meta_path, (json.dumps(meta_out, indent=2, sort_keys=True) + "\n").encode("utf-8"), 0o600)
+    print("snapshotted")
+    sys.exit(0)
+
+if action == "restore":
+    meta, payloads, msg = load_last_good()
+    if meta is None:
+        print(msg)
+        sys.exit(2)
+    live_files, issues = collect_live()
+    preflight_ok, _ = check_preflight(live_files, issues)
+    if preflight_ok and compute_digest(live_files) == meta["digest"]:
+        print("already_matches")
+        sys.exit(3)
+
+    ensure_dir(state_dir, 0o700, enforce_leaf=True)
+    rej_dir = os.path.join(state_dir, "rejected-config")
+    rej_tmp = f"{rej_dir}.tmp.{os.getpid()}"
+    rej_old = f"{rej_dir}.old.{os.getpid()}"
+    shutil.rmtree(rej_tmp, ignore_errors=True)
+    ensure_dir(rej_tmp, 0o700, enforce_leaf=True)
+    for rel, (_p, data, _mode, _mtime) in live_files.items():
+        dest = os.path.join(rej_tmp, rel)
+        ensure_dir(os.path.dirname(dest), 0o700)
+        atomic_write_bytes(dest, data, 0o600)
+    if os.path.lexists(rej_dir):
+        shutil.rmtree(rej_old, ignore_errors=True)
+        os.replace(rej_dir, rej_old)
+    os.replace(rej_tmp, rej_dir)
+    shutil.rmtree(rej_old, ignore_errors=True)
+
+    expected_conf_rels = {r for r in payloads if r.startswith("conf/")}
+    if os.path.isdir(conf_dir) and not os.path.islink(conf_dir):
+        for root, dirs, names in os.walk(conf_dir, topdown=False, followlinks=False):
+            for name in names:
+                full = os.path.join(root, name)
+                if os.path.islink(full):
+                    continue
+                rel_sub = os.path.relpath(full, conf_dir).replace(os.sep, "/")
+                if is_skipped_name(rel_sub):
+                    continue
+                if f"conf/{rel_sub}" not in expected_conf_rels:
+                    try:
+                        os.unlink(full)
+                    except OSError:
+                        pass
+            if root != conf_dir and not os.listdir(root):
+                try:
+                    os.rmdir(root)
+                except OSError:
+                    pass
+
+    file_specs = meta["files"]
+    atomic_write_bytes(uci_conf, payloads["uci"], int(file_specs["uci"]["mode"]))
+    for rel in sorted(expected_conf_rels):
+        sub = rel[len("conf/"):]
+        atomic_write_bytes(os.path.join(conf_dir, sub), payloads[rel], int(file_specs[rel]["mode"]))
+    atomic_write_bytes(rendered_conf, payloads["rendered"], int(file_specs["rendered"]["mode"]))
+    print("restored")
+    sys.exit(0)
+
+if action == "status":
+    meta, _p, msg = load_last_good()
+    live_files, issues = collect_live()
+    ok, pre_msg = check_preflight(live_files, issues)
+    out = {
+        "last_good": msg,
+        "last_good_digest": meta.get("digest") if meta else "",
+        "preflight_ok": ok,
+        "preflight_msg": pre_msg,
+        "live_digest": compute_digest(live_files),
+    }
+    print(json.dumps(out, sort_keys=True))
+    sys.exit(0)
+
+sys.exit(2)
+PY
+}
+
+# Remove stale persistent SmartDNS caches so poisoned entries do not survive restarts.
+_smartdns_purge_caches() {
+	local _cf
+	for _cf in ${SMARTDNS_CACHE_FILES:-/tmp/cache/smartdns/smartdns.cache /etc/smartdns/smartdns.cache}; do
+		[ -f "$_cf" ] || continue
+		rm -f "$_cf" 2>/dev/null || log "WARN: failed to remove SmartDNS cache file ${_cf}"
+	done
+}
+
+# Restart SmartDNS safely (escalating to verified SIGKILL when a hung process
+# ignores SIGTERM), wait for port readiness, and flush dnsmasq cache via restart.
+_smartdns_bounce_and_flush() {
+	local _vpn_health="${1:-unknown}"
+	local _init_s="${SMARTDNS_INIT_SCRIPT:-/etc/init.d/smartdns}"
+	local _dnsmasq_s="${DNSMASQ_INIT_SCRIPT:-/etc/init.d/dnsmasq}"
+	local _init_to="${SMARTDNS_INIT_TIMEOUT:-15}"
+	local _dm_to="${DNSMASQ_INIT_TIMEOUT:-10}"
+	local _tries="${SMARTDNS_SETTLE_TRIES:-15}"
+	local _sleep_s="${SMARTDNS_SETTLE_SLEEP:-0.2}"
+	local _max_s="${SMARTDNS_SETTLE_MAX_S:-4}"
+	local _pre_ids _entry _old_pid _old_ticks _wait_i
+	local _try=0 _settled=0 _deadline _no_frac_sleep=0
+
+	case "$_init_to" in '' | *[!0-9]*) _init_to=15 ;; esac
+	case "$_dm_to" in '' | *[!0-9]*) _dm_to=10 ;; esac
+	case "$_tries" in '' | *[!0-9]*) _tries=15 ;; esac
+	case "$_max_s" in '' | *[!0-9]*) _max_s=4 ;; esac
+	case "$_sleep_s" in
+	'' | *[!0-9.]* | .* | *. | *.*.*) _sleep_s=0.2 ;;
+	*[1-9]*) ;;
+	*) _sleep_s=0.2 ;;
+	esac
+
+	_SMARTDNS_LAST_SIGKILL=0
+	_SMARTDNS_LAST_DNSMASQ_OK=0
+	_SMARTDNS_LAST_POST_IDS=""
+	_SMARTDNS_LAST_POST_RC=1
+	_SMARTDNS_USED_DOMESTIC_FB=0
+	_pre_ids=$(_smartdns_live_identities || true)
+
+	if [ -x "$_init_s" ]; then
+		timeout -k 2 "$_init_to" "$_init_s" stop </dev/null >/dev/null 2>&1 9>&- 200>&- || true
+	fi
+
+	for _entry in $_pre_ids; do
+		_old_pid="${_entry%%:*}"
+		_old_ticks="${_entry#*:}"
+		if _smartdns_pid_still_matches "$_old_pid" "$_old_ticks"; then
+			log "WARN: SmartDNS PID ${_old_pid} survived graceful stop, escalating to SIGKILL"
+			kill -KILL "$_old_pid" 2>/dev/null || true
+			_SMARTDNS_LAST_SIGKILL=1
+			_wait_i=0
+			while [ "$_wait_i" -lt 10 ]; do
+				if ! _smartdns_pid_still_matches "$_old_pid" "$_old_ticks"; then
+					break
+				fi
+				if [ "$_no_frac_sleep" -eq 0 ] && sleep 0.1 2>/dev/null; then
+					_wait_i=$((_wait_i + 1))
+				else
+					_no_frac_sleep=1
+					sleep 1 2>/dev/null || break
+					_wait_i=$((_wait_i + 5))
+				fi
+			done
+		fi
+	done
+
+	_smartdns_purge_caches
+	_ensure_smartdns_loader_fix
+
+	if [ -x "$_init_s" ]; then
+		timeout -k 2 "$_init_to" "$_init_s" start </dev/null >/dev/null 2>&1 9>&- 200>&- || true
+	fi
+
+	_deadline=$((SECONDS + _max_s))
+	while [ "$_try" -lt "$_tries" ]; do
+		_SMARTDNS_LAST_POST_IDS=$(_smartdns_live_identities || true)
+		_SMARTDNS_LAST_POST_RC=1
+		if [ -n "$_SMARTDNS_LAST_POST_IDS" ]; then
+			_SMARTDNS_LAST_POST_RC=0
+			_smartdns_probe_with_fallback "$_vpn_health" || _SMARTDNS_LAST_POST_RC=$?
+			if [ "$_SMARTDNS_LAST_POST_RC" -eq 0 ]; then
+				_settled=1
+				break
+			fi
+			if [ "$_SMARTDNS_LAST_POST_RC" -eq 3 ]; then
+				break
+			fi
+		fi
+		[ "$SECONDS" -ge "$_deadline" ] && break
+		_try=$((_try + 1))
+		if [ "$_try" -lt "$_tries" ]; then
+			if { [ "$_no_frac_sleep" -eq 0 ] || [ "${_sleep_s#*.}" = "$_sleep_s" ]; } &&
+				sleep "$_sleep_s" 2>/dev/null; then
+				:
+			elif [ "${_sleep_s#*.}" != "$_sleep_s" ]; then
+				_no_frac_sleep=1
+				sleep 1 2>/dev/null || break
+			else
+				break
+			fi
+		fi
+	done
+
+	if [ -x "$_dnsmasq_s" ]; then
+		if timeout -k 2 "$_dm_to" "$_dnsmasq_s" restart </dev/null >/dev/null 2>&1 9>&- 200>&-; then
+			_SMARTDNS_LAST_DNSMASQ_OK=1
+		else
+			log "WARN: dnsmasq restart failed during SmartDNS recovery"
+		fi
+	fi
+
+	[ "$_settled" -eq 1 ]
+}
+
+# Record one SmartDNS recovery attempt into the bounded JSONL ledger.
+_smartdns_record_ledger() {
+	_smartdns_config_ctl record-ledger "$@" >/dev/null 2>&1 || true
+}
+
+# Fire one-shot SmartDNS exhaustion alert on its own private cooldown stamp
+# (bypassing global _alert_last_ts so earlier VPN/fw4/diagnosis alerts never
+# suppress the one SmartDNS outage page, matching _zoro_mode_loss_alert).
+_smartdns_exhausted_alert() {
+	local _body="${1:-}"
+	local _stamp_dir="${SMARTDNS_ALERT_STAMP_DIR:-${SMARTDNS_STATE_DIR:-/run/surflare/smartdns}}"
+	local _stamp="${_stamp_dir}/smartdns_exhausted.stamp"
+	local _now _prev=0 _age _supp="${SMARTDNS_ALERT_SUPPRESS:-3600}"
+	case "$_supp" in '' | *[!0-9]*) _supp=3600 ;; esac
+	_age="$_supp"
+	mkdir -p "$_stamp_dir" 2>/dev/null && chmod 0700 "$_stamp_dir" 2>/dev/null || true
+	_now=$(date +%s)
+	if [ -f "$_stamp" ]; then
+		{ IFS= read -r _prev <"$_stamp"; } 2>/dev/null || _prev=0
+		case "$_prev" in '' | *[!0-9]*) _prev=0 ;; esac
+		[ "$_prev" -gt 0 ] && _age=$((_now - _prev))
+		[ "$_age" -lt 0 ] && _age="$_supp"
+	fi
+	if [ "$_age" -lt "$_supp" ]; then
+		log "SmartDNS exhaustion alert suppressed (${_age}s < ${_supp}s)"
+		return 0
+	fi
+	printf '%s\n' "$_now" >"$_stamp" 2>/dev/null || true
+	(
+		_deliver_alert "SmartDNS recovery budget exhausted" "$_body" "yes" "fault:smartdns"
+	) 9>&- 200>&- &
+}
+
+# SmartDNS recovery controller: separates process liveness from :6053 lookup
+# progress, preserves last-verified OpenWrt configs, escalates past hung PIDs,
+# flushes dnsmasq on recovery, and enforces bounded episode + window budgets.
+_manage_smartdns() {
+	local _vpn_health="${1:-unknown}"
+	local _miss_thresh="${SMARTDNS_MISS_THRESHOLD:-2}"
+	local _rec_max="${SMARTDNS_RECOVERY_MAX:-3}"
+	local _rec_win="${SMARTDNS_RECOVERY_WINDOW:-600}"
+	local _cur_ids _proc_ok=0 _probe_rc=1 _now _t _new_times="" _win_count=0
+	local _fault_reason _dm_to _dnsmasq_s
+	local _pre_ids _post_ids _post_rc _config_restored=0 _bounce_ok=0
+
+	case "$_miss_thresh" in '' | *[!0-9]* | 0) _miss_thresh=2 ;; esac
+	case "$_rec_max" in '' | *[!0-9]*) _rec_max=3 ;; esac
+	case "$_rec_win" in '' | *[!0-9]* | 0) _rec_win=600 ;; esac
+
+	_now=$(date +%s)
+	for _t in ${_SMARTDNS_RECOVERY_TIMES:-}; do
+		case "$_t" in '' | *[!0-9]*) continue ;; esac
+		[ "$_t" -gt "$_now" ] && _t=$_now
+		if [ $((_now - _t)) -lt "$_rec_win" ]; then
+			_new_times="${_new_times:+$_new_times }$_t"
+			_win_count=$((_win_count + 1))
+		fi
+	done
+	_SMARTDNS_RECOVERY_TIMES="$_new_times"
+
+	_SMARTDNS_USED_DOMESTIC_FB=0
+	if ! _smartdns_probe "${SMARTDNS_PORT:-6053}" "${SMARTDNS_PROBE_DOMAIN:-baidu.com}" --validate >/dev/null 2>&1; then
+		log "WARN: SmartDNS probe configuration invalid or refused (port=${SMARTDNS_PORT:-6053}, domain=${SMARTDNS_PROBE_DOMAIN:-baidu.com}); skipping recovery"
+		return 3
+	fi
+
+	_cur_ids=$(_smartdns_live_identities || true)
+	[ -n "$_cur_ids" ] && _proc_ok=1
+	if [ "$_proc_ok" -eq 1 ]; then
+		_probe_rc=0
+		_smartdns_probe_with_fallback "$_vpn_health" || _probe_rc=$?
+		if [ "$_probe_rc" -eq 3 ]; then
+			return 3
+		fi
+	fi
+
+	if [ "$_proc_ok" -eq 1 ] && [ "$_probe_rc" -eq 0 ]; then
+		if [ "${_SMARTDNS_USED_DOMESTIC_FB:-0}" -eq 0 ]; then
+			_smartdns_config_ctl snapshot "$_cur_ids" "$_now" >/dev/null 2>&1 || true
+		fi
+		if [ "${_smartdns_episode_attempts:-0}" -gt 0 ] || [ "${_smartdns_budget_exhausted:-0}" -eq 1 ]; then
+			_dnsmasq_s="${DNSMASQ_INIT_SCRIPT:-/etc/init.d/dnsmasq}"
+			_dm_to="${DNSMASQ_INIT_TIMEOUT:-10}"
+			case "$_dm_to" in '' | *[!0-9]*) _dm_to=10 ;; esac
+			if [ -x "$_dnsmasq_s" ]; then
+				timeout -k 2 "$_dm_to" "$_dnsmasq_s" restart </dev/null >/dev/null 2>&1 9>&- 200>&- || true
+			fi
+		fi
+		if [ "${_smartdns_misses:-0}" -ge "$_miss_thresh" ] ||
+			[ "${_smartdns_episode_attempts:-0}" -gt 0 ] ||
+			[ "${_smartdns_budget_exhausted:-0}" -eq 1 ]; then
+			log "SmartDNS healthy again (pid=${_cur_ids%%:*}, prior_attempts=${_smartdns_episode_attempts:-0})"
+		fi
+		_smartdns_misses=0
+		_smartdns_episode_attempts=0
+		_smartdns_budget_exhausted=0
+		return 0
+	fi
+
+	if [ "$_proc_ok" -eq 0 ]; then
+		_fault_reason="process not running"
+		_smartdns_misses=$_miss_thresh
+	else
+		case "$_probe_rc" in
+		1 | 124 | 137) _fault_reason="alive (${_cur_ids}) but no matching reply" ;;
+		2) _fault_reason="alive (${_cur_ids}) but reply without valid A answer" ;;
+		*) _fault_reason="alive (${_cur_ids}) but probe failed (rc=${_probe_rc})" ;;
+		esac
+		_smartdns_misses=$((${_smartdns_misses:-0} + 1))
+		if [ "$_smartdns_misses" -lt "$_miss_thresh" ]; then
+			return 0
+		fi
+	fi
+
+	if [ "${_smartdns_episode_attempts:-0}" -ge "$_rec_max" ] || [ "$_win_count" -ge "$_rec_max" ]; then
+		if [ "${_smartdns_budget_exhausted:-0}" -eq 0 ]; then
+			_smartdns_budget_exhausted=1
+			log "CRITICAL: SmartDNS recovery budget exhausted (episode=${_smartdns_episode_attempts:-0}/${_rec_max}, window=${_win_count}/${_rec_max} in ${_rec_win}s): ${_fault_reason}"
+			_smartdns_exhausted_alert "${_fault_reason}; episode=${_smartdns_episode_attempts:-0}/${_rec_max} window=${_win_count}/${_rec_max}"
+		fi
+		return 1
+	fi
+
+	_smartdns_budget_exhausted=0
+	_smartdns_episode_attempts=$((${_smartdns_episode_attempts:-0} + 1))
+	_SMARTDNS_RECOVERY_TIMES="${_SMARTDNS_RECOVERY_TIMES:+$_SMARTDNS_RECOVERY_TIMES }$_now"
+	_win_count=$((_win_count + 1))
+	_pre_ids="$_cur_ids"
+
+	log "WARN: SmartDNS fault detected (${_fault_reason}), recovery attempt ${_smartdns_episode_attempts}/${_rec_max}"
+	if _smartdns_bounce_and_flush "$_vpn_health"; then
+		_bounce_ok=1
+	fi
+	_post_ids="${_SMARTDNS_LAST_POST_IDS:-}"
+	_post_rc="${_SMARTDNS_LAST_POST_RC:-1}"
+
+	if [ -z "$_post_ids" ] || [ "$_post_rc" -ne 0 ]; then
+		if _smartdns_config_ctl restore >/dev/null 2>&1; then
+			_config_restored=1
+			log "WARN: SmartDNS recovery restored last-verified configuration"
+			if _smartdns_bounce_and_flush "$_vpn_health"; then
+				_bounce_ok=1
+			else
+				_bounce_ok=0
+			fi
+			_post_ids="${_SMARTDNS_LAST_POST_IDS:-}"
+			_post_rc="${_SMARTDNS_LAST_POST_RC:-1}"
+		fi
+	fi
+
+	if [ "$_bounce_ok" -eq 1 ] && [ -n "$_post_ids" ] && [ "$_post_rc" -eq 0 ]; then
+		if [ "${_SMARTDNS_USED_DOMESTIC_FB:-0}" -eq 0 ]; then
+			_smartdns_config_ctl snapshot "$_post_ids" "$_now" >/dev/null 2>&1 || true
+		fi
+		_smartdns_record_ledger "$_now" "$_fault_reason" "$_pre_ids" "$_post_ids" \
+			"${_SMARTDNS_LAST_SIGKILL:-0}" "$_config_restored" "${_SMARTDNS_LAST_DNSMASQ_OK:-0}" \
+			"$_smartdns_episode_attempts" "$_win_count" "recovered"
+		log "SmartDNS recovery succeeded (attempt ${_smartdns_episode_attempts}/${_rec_max}, pid=${_post_ids%%:*}, sigkill=${_SMARTDNS_LAST_SIGKILL:-0}, config_restored=${_config_restored})"
+		_smartdns_misses=0
+		_smartdns_episode_attempts=0
+		_smartdns_budget_exhausted=0
+		return 0
+	fi
+
+	_smartdns_record_ledger "$_now" "$_fault_reason" "$_pre_ids" "$_post_ids" \
+		"${_SMARTDNS_LAST_SIGKILL:-0}" "$_config_restored" "${_SMARTDNS_LAST_DNSMASQ_OK:-0}" \
+		"$_smartdns_episode_attempts" "$_win_count" "failed"
+	if [ "$_smartdns_episode_attempts" -ge "$_rec_max" ]; then
+		_smartdns_budget_exhausted=1
+		log "CRITICAL: SmartDNS recovery attempt ${_smartdns_episode_attempts}/${_rec_max} failed and budget exhausted (${_fault_reason}, post_rc=${_post_rc}, config_restored=${_config_restored})"
+		_smartdns_exhausted_alert "${_fault_reason}; attempt ${_smartdns_episode_attempts}/${_rec_max} failed (post_rc=${_post_rc})"
+	else
+		log "WARN: SmartDNS recovery attempt ${_smartdns_episode_attempts}/${_rec_max} failed (${_fault_reason}, post_rc=${_post_rc}, config_restored=${_config_restored})"
+	fi
+	return 1
+}
+
 # Ecosystem health probes: DNS, tmpfs, crond, memory/OOM, BPF.
 # Called once per main loop iteration after health classify.
-# All variables local EXCEPT _DNS_RESTART_TIMES (global, persists
-# across calls for rate limiting).
+# SmartDNS state (_SMARTDNS_RECOVERY_TIMES, _smartdns_misses,
+# _smartdns_episode_attempts, _smartdns_budget_exhausted) persists across calls.
 _run_observability_probes() {
+	local _vpn_health="unknown"
+	if [ "$#" -ge 1 ]; then
+		_vpn_health="${1:-timeout}"
+	fi
 	local _obs_start=$SECONDS
-	local _dns_restarted=0
-	local _new_times _t _count _now_dns
 	local _tmpfs_pct
 	local _mem _pid
 	local _bp_count
 	local _fd_count _fd_limit _fd_pct _ct_count _ct_max _ct_pct
+	local _dm_to _dnsmasq_s
 
-	# Probe 1 -- DNS liveness (router-only)
+	# Probe 1 -- SmartDNS recovery + independent dnsmasq liveness (router-only)
 	if [ "$PLATFORM" = "router" ]; then
-		# Step A -- SmartDNS
-		if ! _proc_alive smartdns && ! pgrep -f '/usr/local/lib/smartdns/smartdns' >/dev/null 2>&1; then
-			_now_dns=$(date +%s)
-			_new_times=""
-			for _t in $_DNS_RESTART_TIMES; do
-				[ $((_now_dns - _t)) -lt "$_DNS_RESTART_WINDOW" ] && \
-					_new_times="$_new_times $_t"
-			done
-			_DNS_RESTART_TIMES="$_new_times"
-			_count=$(echo "$_DNS_RESTART_TIMES" | wc -w)
-			if [ "$_count" -lt "$_DNS_RESTART_MAX" ]; then
-				/etc/init.d/smartdns restart
-				_dns_restarted=1
-				log "SmartDNS was dead, restarted"
-			else
-				log "SmartDNS dead but restart rate-limited ($_count/$_DNS_RESTART_MAX in ${_DNS_RESTART_WINDOW}s)"
-			fi
-		fi
-		# Step B -- dnsmasq (independent of SmartDNS)
+		_manage_smartdns "$_vpn_health" || true
 		if ! _proc_alive dnsmasq; then
-			/etc/init.d/dnsmasq restart
-			log "dnsmasq was dead, restart attempted"
-		elif [ "$_dns_restarted" = 1 ]; then
-			killall -HUP dnsmasq 2>/dev/null
-		fi
-		# Step C -- verify (only after SmartDNS restart)
-		if [ "$_dns_restarted" = 1 ]; then
-			if timeout 10 nslookup baidu.com 127.0.0.1 >/dev/null 2>&1; then
-				_DNS_RESTART_TIMES="$_DNS_RESTART_TIMES $(date +%s)"
-				log "DNS restart verified (nslookup OK)"
-			else
-				log "DNS restart failed verification (nslookup failed)"
+			_dnsmasq_s="${DNSMASQ_INIT_SCRIPT:-/etc/init.d/dnsmasq}"
+			_dm_to="${DNSMASQ_INIT_TIMEOUT:-10}"
+			case "$_dm_to" in '' | *[!0-9]*) _dm_to=10 ;; esac
+			if [ -x "$_dnsmasq_s" ]; then
+				timeout -k 2 "$_dm_to" "$_dnsmasq_s" restart </dev/null >/dev/null 2>&1 9>&- 200>&- || true
 			fi
+			log "dnsmasq was dead, restart attempted"
 		fi
 	fi
 
@@ -1332,6 +2646,9 @@ _remove_dns_fallback() {
 _startup_cleanup_dns_fallback() {
 	local gw
 	gw=$(ip route show default | awk '/default/{print $3; exit}')
+	# The latch notes are this daemon's own litter and are swept whether or not a
+	# default route is known: leaving them behind only silences the next failure.
+	rm -f /run/surflare_self_dial_guard.*.note /run/surflare_dns_local_bypass.*.note 2>/dev/null || true
 	[ -z "$gw" ] && return 0
 	if _cleanup_dns_fallback_rules "$gw"; then
 		_dns_fallback_active=0
@@ -1341,13 +2658,13 @@ _startup_cleanup_dns_fallback() {
 	fi
 	rm -f "$DNS_CLEANUP_DEFER_FILE"
 	rm -f "$DNS_STUCK_FILE"
-	rm -f /run/surflare_self_dial_guard.*.note 2>/dev/null || true
 }
 
 # surflare drops all ICMP/ICMPv6 in output to prevent tunnel leaks.
 # That kills LAN RA/DHCPv6/PMTUD -- insert LAN bypass before the drop.
 # Must re-run after every connect since surflare recreates its table.
 _patch_surflare_icmp_lan() {
+	[ "${SESSION_MODE:-surflare}" = "retired" ] && return 0
 	nft list table inet surflare >/dev/null 2>&1 || return 0
 	# already patched
 	if nft -a list chain inet surflare output 2>/dev/null \
@@ -1450,18 +2767,28 @@ _self_dial_report() {
 # before deleting; the extra read only happens when there is something to
 # delete.
 _self_dial_delete_tagged() {
-	local h="$1" now err
+	local h="$1" tag="${2:-$_SELF_DIAL_TAG}" quiet="${3:-}" now err
 	now=$(nft -a list chain inet surflare output 2>/dev/null) || return 0
-	printf '%s\n' "$now" | grep -F "comment \"$_SELF_DIAL_TAG\"" \
+	printf '%s\n' "$now" | grep -F "comment \"$tag\"" \
 		| grep -q "# handle $h\$" || return 0
 	if err=$(nft delete rule inet surflare output handle "$h" 2>&1); then
 		return 0
 	fi
+	# The caller that owns the rule names it in its own report; this one is the
+	# guard's, and a copy of ours announced as the guard's is a wrong lead.
+	[ -n "$quiet" ] && return 0
 	_self_dial_report "delete-failed-$h" \
 		"could not remove stale copy $h: ${err%%$'\n'*}"
 }
 
 _patch_surflare_self_dial_guard() {
+	[ "${SESSION_MODE:-surflare}" = "retired" ] && return 0
+	# The same rebuilds that recreate the guard also recreate the chain's own
+	# DNS mark rules, so the local-destination bypass is re-applied here, ahead
+	# of every return: a call placed after them runs only when this function
+	# fails, which is how the first version of this fix came to do nothing in
+	# production while its test stayed green.
+	_ensure_dns_local_bypass
 	# -a is not decoration: handles only appear in the listing when it is
 	# passed, and every decision below keys on them.
 	local listing err tagged our_line our_handle head_handle stale first
@@ -1522,6 +2849,316 @@ _patch_surflare_self_dial_guard() {
 	first="${err%%$'\n'*}"
 	[ -z "$first" ] && first="(nft failed with no output)"
 	_self_dial_report "$first" "insert failed: $first"
+}
+
+# A query a local process sends to this router still carries dport 53, so the
+# chain's own mark rules catch it before dnsmasq sees it and hand it to the
+# tproxy inbound.  That inbound forwards a connection to its original
+# destination -- the router itself -- so the query is never answered.  Measured
+# on live with the marks in place: 127.0.0.1:53 and the LAN address answered
+# 0/5 probes while ::1, which no mark rule matched, answered 5/5, and every
+# getaddrinfo on the router paid the dead-server timeout before falling back.
+#
+# Accept local destinations ahead of the marks.  It stays behind the self-dial
+# guard, which must remain the chain's first rule, and it is keyed by its own
+# comment: the tag is ours alone and survives rendering, while matching on rule
+# text would also adopt a rule someone else wrote.
+_DNS_LOCAL_TAG="watchdog-dns-local-bypass"
+
+# True when a rule line selects DNS.  Recognised: a bare `dport 53`, a set such as
+# `dport { 53, 853 }`, a named port set (`dport @name`, which cannot be read off the
+# line and may hold 53, so it counts), and the portless catch-all that marks every
+# tcp/udp packet.  A substring test is not enough: `5353` contains `53`, and in a
+# set the port hides behind punctuation. The caller joins wrapped rules first.
+# A port range spanning 53 and a single-protocol, portless selector are not
+# recognised here; placement uses the guard rather than this diagnostic check.
+_dns_selects_rule() {
+	local rule spec
+	# Only the rule's own port spec is read.  nft renders a counter, the handle and
+	# the comment into the same line, and none of them is part of what the rule
+	# selects: a counter that happens to read 53, or a comment that mentions a
+	# port, must not make the rule look like a DNS rule -- nor hide one.
+	# Only the comment needs stripping: the port spec is parsed from the literal
+	# `dport` onward, so a handle's digits can never reach it.
+	rule=$(printf '%s\n' "$1" | sed -e 's/comment "[^"]*"//')
+	spec=$(printf '%s\n' "$rule" | sed -n 's/.*dport {\([^}]*\)}.*/\1/p')
+	if [ -z "$spec" ]; then
+		spec=$(printf '%s\n' "$rule" | sed -n 's/.*dport \([^ ]*\).*/\1/p')
+	fi
+	# A named port set cannot be read off the line, and an unknown set may hold 53:
+	# counting it as DNS keeps the accept above it rather than quietly leaving it
+	# below a rule that would take the query first.
+	case "$spec" in @*) return 0 ;; esac
+	if [ -z "$spec" ]; then
+		# No port selector at all: only the portless catch-all that hands the
+		# proxy's whole protocol set over counts as selecting DNS.
+		printf '%s\n' "$rule" | grep -Eq 'l4proto.*(tcp.*udp|udp.*tcp)'
+		return
+	fi
+	printf '%s\n' "$spec" | grep -Eq '(^|[^0-9])53([^0-9]|$)'
+}
+
+_ensure_dns_local_bypass() {
+	local listing ours first_idx dns_idx guard_idx next_handle err reason copy_idx copy_handle
+	local stale_handles="" replacement_handle candidate_idx
+	# No existence probe of its own: a missing chain fails this listing, and the
+	# chain is the proxy's -- it is absent between a teardown and the next start
+	# and comes back by itself, so that is not a fault to report.
+	listing=$(nft -a list chain inet surflare output 2>/dev/null) || return 0
+	# Placement never keys on how a DNS rule is spelled.  The accept goes directly
+	# under the self-dial guard -- that is, before whatever rule follows the guard
+	# -- and at the head only when the chain carries no guard.  Choosing an anchor
+	# by spelling is what made the first version miss a set form and land behind a
+	# catch-all.
+	ours=$(printf '%s\n' "$(_logical_rules "$listing")" |
+		grep -nF "comment \"$_DNS_LOCAL_TAG\"" | cut -d: -f1)
+	if [ -n "$ours" ]; then
+		first_idx=$(printf '%s\n' "$ours" | head -1)
+		# Steady state: one copy, no DNS rule above it, and the guard still above
+		# it.  _first_dns_rule_index answers 0 when the chain selects no DNS at all,
+		# which satisfies the ordering instead of failing it: reading that 0 as a
+		# line number made a chain with no DNS rules look drifted and rewrote two
+		# rules on every pass.
+		dns_idx=$(_first_dns_rule_index "$listing")
+		guard_idx=$(_rule_index_of_comment "$listing" "$_SELF_DIAL_TAG")
+		# The accept already sits as high as it may -- directly under the guard -- and
+		# a DNS rule above the guard still takes the query first.  Rewriting cannot
+		# move somebody else's rule, so the chain is reported and left alone instead of
+		# being deleted and re-appended on every pass.
+		if [ "$guard_idx" -gt 0 ] && [ "$first_idx" -eq "$((guard_idx + 1))" ] &&
+			[ "$dns_idx" -gt 0 ] && [ "$dns_idx" -lt "$guard_idx" ]; then
+			_dns_local_report "behind-dns-foreign" \
+				"a DNS rule sits above the self-dial guard; the accept cannot get ahead of it"
+			return 0
+		fi
+		# Position is not the whole story: a rule carrying our tag but selecting
+		# something else would be adopted forever and never repaired, which is why the
+		# guard checks its own rule's body the same way.
+		if [ "$(printf '%s\n' "$ours" | wc -l)" -eq 1 ] &&
+			_rule_at_index "$listing" "$first_idx" |
+			grep -Eq "^fib daddr type local accept comment \"$_DNS_LOCAL_TAG\"" &&
+			{ [ "$dns_idx" -eq 0 ] || [ "$dns_idx" -gt "$first_idx" ]; } &&
+			{ [ "$guard_idx" -eq 0 ] || [ "$guard_idx" -lt "$first_idx" ]; }; then
+			_dns_local_note_clear
+			return 0
+		fi
+		# Keep the old handles, but do not delete a working accept before its
+		# replacement has landed. A failed insert must leave the old chain intact.
+		for copy_idx in $ours; do
+			copy_handle=$(_rule_at_index "$listing" "$copy_idx" |
+				sed -n 's/.*# handle \([0-9]*\).*/\1/p')
+			[ -n "$copy_handle" ] && stale_handles="$stale_handles $copy_handle"
+		done
+	fi
+	# The accept matches every local destination, and 127.0.0.1:10800 is one of
+	# them, so it must sit *under* the self-dial guard rather than above it.  Three
+	# placements cover every chain: before the rule that follows the guard, appended
+	# when the guard is the last rule, and at the head only when there is no guard.
+	# The listing carries the table and chain headers, so the guard's line number
+	# says nothing on its own; whatever follows the guard is the rule to insert
+	# before, and a listing that ends at the guard has no such handle.
+	guard_idx=$(_rule_index_of_comment "$listing" "$_SELF_DIAL_TAG")
+	next_handle=""
+	if [ "$guard_idx" -gt 0 ]; then
+		# The rule after the guard can be rendered over several lines, and only the
+		# last of them carries the handle, so this scans forward instead of reading one
+		# line.  Reading a single line made a wrapped rule look like "the guard is
+		# last", which silently switched the placement to append -- below the DNS marks.
+		next_handle=$(_rule_at_index "$listing" "$((guard_idx + 1))" |
+			sed -n 's/.*# handle \([0-9]*\).*/\1/p')
+	fi
+	# A duplicate does not require another insert if the intended position already
+	# holds a usable copy. Keep it while retrying cleanup of the other handles.
+	candidate_idx=$((guard_idx + 1))
+	replacement_handle=""
+	if _rule_at_index "$listing" "$candidate_idx" |
+		grep -Eq "^fib daddr type local accept comment \"$_DNS_LOCAL_TAG\""; then
+		replacement_handle=$(_rule_at_index "$listing" "$candidate_idx" |
+			sed -n 's/.*# handle \([0-9]*\).*/\1/p')
+	fi
+	if [ -z "$replacement_handle" ]; then
+		# Exit status, not "printed nothing": nft can succeed and still write to stderr,
+		# and a silent stderr is not the same thing as a rule that landed.  A failure
+		# that says nothing still has to carry a reason, or the report reads "failed: "
+		# and the operator learns nothing -- that default is applied at each report.
+		if [ -n "$next_handle" ]; then
+			if ! err=$(nft insert rule inet surflare output position "$next_handle" \
+				fib daddr type local accept comment "$_DNS_LOCAL_TAG" 2>&1); then
+				reason=${err%%$'\n'*}
+				[ -n "$reason" ] || reason="(nft failed with no output)"
+				_dns_local_report "insert-failed-position" \
+					"inserting the local-destination accept under the guard failed: ${reason}"
+				return 0
+			fi
+		elif [ "$guard_idx" -gt 0 ]; then
+			# The guard is the chain's last rule, so appending is the only way to land
+			# under it.  Inserting at the head here put the accept above the very drop
+			# it has to sit under, and nothing converged.
+			if ! err=$(nft add rule inet surflare output \
+				fib daddr type local accept comment "$_DNS_LOCAL_TAG" 2>&1); then
+				reason=${err%%$'\n'*}
+				[ -n "$reason" ] || reason="(nft failed with no output)"
+				_dns_local_report "insert-failed-append" \
+					"appending the local-destination accept under the guard failed: ${reason}"
+				return 0
+			fi
+		elif ! err=$(nft insert rule inet surflare output \
+			fib daddr type local accept comment "$_DNS_LOCAL_TAG" 2>&1); then
+			reason=${err%%$'\n'*}
+			[ -n "$reason" ] || reason="(nft failed with no output)"
+			_dns_local_report "insert-failed-head" \
+				"inserting the local-destination accept at the head failed: ${reason}"
+			return 0
+		fi
+	fi
+	# Verify the replacement at its intended position, not the first tagged
+	# copy: an old copy can still be above the guard until cleanup completes.
+	if ! listing=$(nft -a list chain inet surflare output 2>/dev/null); then
+		_dns_local_report "chain-unreadable-after-insert" \
+			"the chain could not be read after inserting the replacement; old copies were kept"
+		return 0
+	fi
+	guard_idx=$(_rule_index_of_comment "$listing" "$_SELF_DIAL_TAG")
+	candidate_idx=$((guard_idx + 1))
+	if ! _rule_at_index "$listing" "$candidate_idx" |
+		grep -Eq "^fib daddr type local accept comment \"$_DNS_LOCAL_TAG\""; then
+		first_idx=$(_rule_index_of_comment "$listing" "$_DNS_LOCAL_TAG")
+		if [ "$first_idx" -eq 0 ]; then
+			_dns_local_report "vanished" \
+				"the local-destination accept was absent right after a successful insert"
+		elif [ "$guard_idx" -gt "$first_idx" ]; then
+			_dns_local_report "guard-below" \
+				"the self-dial guard sits below the local-destination accept"
+		else
+			_dns_local_report "behind-dns" \
+				"the local-destination accept sits behind a DNS rule and will not match"
+		fi
+		return 0
+	fi
+	replacement_handle=$(_rule_at_index "$listing" "$candidate_idx" |
+		sed -n 's/.*# handle \([0-9]*\).*/\1/p')
+	[ -n "$replacement_handle" ] || return 0
+	for copy_handle in $stale_handles; do
+		[ "$copy_handle" = "$replacement_handle" ] && continue
+		_self_dial_delete_tagged "$copy_handle" "$_DNS_LOCAL_TAG" quiet
+	done
+	if [ -n "$stale_handles" ]; then
+		if ! listing=$(nft -a list chain inet surflare output 2>/dev/null); then
+			_dns_local_report "chain-unreadable-after-delete" \
+				"the chain could not be read after removing a stale copy, so its state is unknown"
+			return 0
+		fi
+		ours=$(printf '%s\n' "$(_logical_rules "$listing")" |
+			grep -F "comment \"$_DNS_LOCAL_TAG\"" |
+			sed -n 's/.*# handle \([0-9]*\).*/\1/p')
+		if [ "$ours" != "$replacement_handle" ]; then
+			_dns_local_report "copy-stuck" \
+				"a stale copy of the local-destination accept could not be removed"
+			return 0
+		fi
+	fi
+	first_idx=$(_rule_index_of_comment "$listing" "$_DNS_LOCAL_TAG")
+	dns_idx=$(_first_dns_rule_index "$listing")
+	if [ "$dns_idx" -gt 0 ] && [ "$dns_idx" -lt "$first_idx" ]; then
+		_dns_local_report "behind-dns" \
+			"the local-destination accept sits behind a DNS rule and will not match"
+		return 0
+	fi
+	_dns_local_note_clear
+}
+
+# One logical rule per line, so a rule nft wrapped over several lines is still one
+# rule to every reader here.
+_logical_rules() {
+	# One invocation for the entire listing: per-line sed starts a process for
+	# every rule on each watchdog tick. A handle terminates a wrapped rule.
+	printf '%s\n' "$1" | awk '
+		{
+			sub(/^[[:space:]]+/, "")
+			sub(/[[:space:]]+$/, "")
+			if ($0 == "") next
+			if (buf == "" && ($0 ~ /^(table|chain) .*\{/ ||
+			    $0 ~ /^type .*;$/ || $0 == "}")) next
+			buf = (buf == "" ? $0 : buf " " $0)
+			if ($0 ~ /# handle [0-9]+$/) {
+				print buf
+				buf = ""
+			}
+		}'
+}
+# Index of the logical rule carrying a comment tag, 0 when there is none.
+_rule_index_of_comment() {
+	local n=0 rule
+	while IFS= read -r rule; do
+		n=$((n + 1))
+		if printf '%s\n' "$rule" | grep -qF "comment \"$2\""; then
+			printf '%s\n' "$n"
+			return 0
+		fi
+	done <<EOF
+$(_logical_rules "$1")
+EOF
+	printf '0\n'
+}
+
+# Index of the first logical rule that selects DNS, 0 when there is none.
+_first_dns_rule_index() {
+	local n=0 rule
+	while IFS= read -r rule; do
+		n=$((n + 1))
+		if _dns_selects_rule "$rule"; then
+			printf '%s\n' "$n"
+			return 0
+		fi
+	done <<EOF
+$(_logical_rules "$1")
+EOF
+	printf '0\n'
+}
+
+# The logical rule at an index, for shape checks.
+_rule_at_index() {
+	local n=0 rule
+	while IFS= read -r rule; do
+		n=$((n + 1))
+		if [ "$n" -eq "$2" ]; then
+			printf '%s\n' "$rule"
+			return 0
+		fi
+	done <<EOF
+$(_logical_rules "$1")
+EOF
+}
+
+# The bypass keeps its own latch: the self-dial guard clears its note on every
+# healthy pass, which would re-log a persistent DNS failure on every tick.
+_DNS_LOCAL_NOTE="${_DNS_LOCAL_NOTE:-/run/surflare_dns_local_bypass.$$.note}"
+
+_dns_local_report() {
+	# Same latch discipline as the self-dial note: a condition is said once per
+	# cause, and the note is read only when it is a regular file, so a symlink or
+	# a FIFO dropped in /run cannot steer this.
+	local said=""
+	if [ -f "$_DNS_LOCAL_NOTE" ] && [ ! -L "$_DNS_LOCAL_NOTE" ]; then
+		said=$(cat "$_DNS_LOCAL_NOTE" 2>/dev/null || true)
+	fi
+	[ "$1" = "$said" ] && return 0
+	log "WARN: DNS local bypass: $2"
+	if ! (
+		umask 077
+		printf '%s' "$1" >"${_DNS_LOCAL_NOTE}.tmp"
+	) 2>/dev/null; then
+		rm -f "${_DNS_LOCAL_NOTE}.tmp" 2>/dev/null || true
+		return 0
+	fi
+	mv -f "${_DNS_LOCAL_NOTE}.tmp" "$_DNS_LOCAL_NOTE" 2>/dev/null ||
+		rm -f "${_DNS_LOCAL_NOTE}.tmp" 2>/dev/null || true
+}
+
+# A verified-healthy pass clears the latch, so a later, different failure is
+# reported again; nothing else in the daemon would clear it.
+_dns_local_note_clear() {
+	rm -f "$_DNS_LOCAL_NOTE" 2>/dev/null || true
 }
 
 _setup_kernel_moat() {
@@ -1764,59 +3401,9 @@ tmp_nft_v6=$(mktemp /tmp/cn_ipv6.XXXXXX)
 	fi
 
 	# --- killswitch bypass sets (both modes, one atomic batch) ---
-	# Build a single nft batch file containing flush+add for all sources
-	# (v4 + cloud CDN extra + v6).  One nft -f call = one netlink transaction.
-	# No race window between cn_ipv4.txt and cn_ipv4_extra.txt loading.
-	local _ks_batch
-_ks_batch=$(mktemp /tmp/ks_bypass_all.XXXXXX)
-	local _ks_sources=0
-	: > "$_ks_batch"
-
-	if [ -f "$cn_v4_file" ]; then
-		local _cn_count _cn_date _ks_v4
-		_cn_count=$(grep -vc '^#' "$cn_v4_file" 2>/dev/null || echo 0)
-		_cn_date=$(stat -c '%y' "$cn_v4_file" 2>/dev/null | cut -d' ' -f1)
-		_ks_v4=$(_filter_prefixes "$cn_v4_file" 4)
-		if [ -n "$_ks_v4" ]; then
-			{
-				printf 'flush set inet killswitch bypass_ipv4\n'
-				printf 'add element inet killswitch bypass_ipv4 { %s }\n' "$_ks_v4"
-			} >> "$_ks_batch"
-			_ks_sources=$((_ks_sources + 1))
-		else
-			log "WARN: ${cn_v4_file} has no valid CIDRs, bypass_ipv4 not updated"
-		fi
+	if _load_cn_bypass_sets; then
+		bypass_applied=$((bypass_applied + 1))
 	fi
-	# Cloud CDN extra: additive to bypass_ipv4 (same batch, no separate flush).
-	if [ -f "$cn_v4_extra_file" ]; then
-		local _ks_extra
-		_ks_extra=$(_filter_prefixes "$cn_v4_extra_file" 4)
-		[ -n "$_ks_extra" ] && \
-			printf 'add element inet killswitch bypass_ipv4 { %s }\n' "$_ks_extra" >> "$_ks_batch"
-	fi
-	if [ -f "$cn_v6_file" ]; then
-		local _ks_v6
-		_ks_v6=$(_filter_prefixes "$cn_v6_file" 6)
-		if [ -n "$_ks_v6" ]; then
-			{
-				printf 'flush set inet killswitch bypass_ipv6\n'
-				printf 'add element inet killswitch bypass_ipv6 { %s }\n' "$_ks_v6"
-			} >> "$_ks_batch"
-			_ks_sources=$((_ks_sources + 1))
-		else
-			log "WARN: ${cn_v6_file} has no valid CIDRs, bypass_ipv6 not updated"
-		fi
-	fi
-
-	if [ "$_ks_sources" -gt 0 ]; then
-		if nft -f "$_ks_batch" 2>/dev/null; then
-			bypass_applied=$((bypass_applied + _ks_sources))
-			log "Killswitch bypass synced: v4+extra+v6 atomic, mode=${MODE}"
-		else
-			log "WARN: killswitch bypass atomic sync failed"
-		fi
-	fi
-	rm -f "$_ks_batch"
 
 	if [ "$bypass_applied" -eq 0 ]; then
 		log "WARN: no chnroute files; CN bypass disabled"
@@ -1824,6 +3411,64 @@ _ks_batch=$(mktemp /tmp/ks_bypass_all.XXXXXX)
 	# cn_direct is NOT populated here: _restore_tproxy (called later in the
 	# connect flow) does destroy+reload which empties all sets.  The connect
 	# flow calls _load_tproxy_cn_direct after _restore_tproxy instead.
+}
+
+# Load CN CIDRs into killswitch bypass_ipv4 (+ cn_ipv4_extra) and bypass_ipv6
+# in one atomic netlink batch.  Returns 0 if sets synced, 2 if no CN CIDRs
+# exist to load, or 1 if killswitch is absent or nft fails.
+_load_cn_bypass_sets() {
+	nft list table inet killswitch >/dev/null 2>&1 || return 1
+	local cn_v4_file="/etc/surflare/cn_ipv4.txt"
+	local cn_v4_extra_file="/etc/surflare/cn_ipv4_extra.txt"
+	local cn_v6_file="/etc/surflare/cn_ipv6.txt"
+	local _ks_batch _ks_sources=0 _ks_v4 _ks_extra _ks_v6
+	_ks_batch=$(mktemp /tmp/ks_bypass_all.XXXXXX) || return 1
+	: >"$_ks_batch"
+	if [ -f "$cn_v4_file" ]; then
+		_ks_v4=$(_filter_prefixes "$cn_v4_file" 4)
+		if [ -n "$_ks_v4" ]; then
+			{
+				printf 'flush set inet killswitch bypass_ipv4\n'
+				printf 'add element inet killswitch bypass_ipv4 { %s }\n' "$_ks_v4"
+			} >>"$_ks_batch"
+			_ks_sources=$((_ks_sources + 1))
+		else
+			log "WARN: ${cn_v4_file} has no valid CIDRs, bypass_ipv4 not updated"
+		fi
+	fi
+	if [ -f "$cn_v4_extra_file" ]; then
+		_ks_extra=$(_filter_prefixes "$cn_v4_extra_file" 4)
+		[ -n "$_ks_extra" ] && {
+			[ "$_ks_sources" -eq 0 ] && printf 'flush set inet killswitch bypass_ipv4\n' >>"$_ks_batch"
+			printf 'add element inet killswitch bypass_ipv4 { %s }\n' "$_ks_extra" >>"$_ks_batch"
+			_ks_sources=$((_ks_sources + 1))
+		}
+	fi
+	if [ -f "$cn_v6_file" ]; then
+		_ks_v6=$(_filter_prefixes "$cn_v6_file" 6)
+		if [ -n "$_ks_v6" ]; then
+			{
+				printf 'flush set inet killswitch bypass_ipv6\n'
+				printf 'add element inet killswitch bypass_ipv6 { %s }\n' "$_ks_v6"
+			} >>"$_ks_batch"
+			_ks_sources=$((_ks_sources + 1))
+		else
+			log "WARN: ${cn_v6_file} has no valid CIDRs, bypass_ipv6 not updated"
+		fi
+	fi
+	if [ "$_ks_sources" -eq 0 ]; then
+		rm -f "$_ks_batch"
+		return 2
+	fi
+	local _rc=0
+	if nft -f "$_ks_batch" 2>/dev/null; then
+		log "Killswitch bypass synced: v4+extra+v6 atomic, mode=${MODE}"
+	else
+		log "WARN: killswitch bypass atomic sync failed"
+		_rc=1
+	fi
+	rm -f "$_ks_batch"
+	return "$_rc"
 }
 
 # Load CN CIDRs into sw_lan_tproxy cn_direct/cn6_direct sets so that
@@ -1846,30 +3491,24 @@ _load_tproxy_cn_direct() {
 	local cn_v4_extra_file="/etc/surflare/cn_ipv4_extra.txt"
 	local cn_v6_file="/etc/surflare/cn_ipv6.txt"
 	local _batch="/tmp/tproxy_cn_direct_$$.nft"
-	local _loaded=0
+	local _loaded=0 _rc=0
+	local _v4_cidrs="" _extra_cidrs=""
 
 	: > "$_batch"
 	# IPv4: cn_ipv4.txt + cn_ipv4_extra.txt
-	[ ! -f "$cn_v4_file" ] && \
+	[ ! -f "$cn_v4_file" ] && [ ! -f "$cn_v4_extra_file" ] && \
 		log "WARN: ${cn_v4_file} missing, cn_direct will be empty"
-	if [ -f "$cn_v4_file" ]; then
-		local _v4_cidrs
-		_v4_cidrs=$(_filter_prefixes "$cn_v4_file" 4)
-		if [ -n "$_v4_cidrs" ]; then
-			{
-				printf 'flush set inet sw_lan_tproxy cn_direct\n'
-				printf 'add element inet sw_lan_tproxy cn_direct { %s }\n' "$_v4_cidrs"
-			} >> "$_batch"
-			_loaded=$((_loaded + 1))
-		else
-			log "WARN: ${cn_v4_file} has no valid CIDRs"
-		fi
-	fi
-	if [ -f "$cn_v4_extra_file" ]; then
-		local _extra_cidrs
-		_extra_cidrs=$(_filter_prefixes "$cn_v4_extra_file" 4)
+	[ -f "$cn_v4_file" ] && _v4_cidrs=$(_filter_prefixes "$cn_v4_file" 4)
+	[ -f "$cn_v4_extra_file" ] && _extra_cidrs=$(_filter_prefixes "$cn_v4_extra_file" 4)
+	if [ -n "$_v4_cidrs" ] || [ -n "$_extra_cidrs" ]; then
+		printf 'flush set inet sw_lan_tproxy cn_direct\n' >> "$_batch"
+		[ -n "$_v4_cidrs" ] && \
+			printf 'add element inet sw_lan_tproxy cn_direct { %s }\n' "$_v4_cidrs" >> "$_batch"
 		[ -n "$_extra_cidrs" ] && \
 			printf 'add element inet sw_lan_tproxy cn_direct { %s }\n' "$_extra_cidrs" >> "$_batch"
+		_loaded=$((_loaded + 1))
+	else
+		log "WARN: ${cn_v4_file} has no valid CIDRs"
 	fi
 	# IPv6: cn_ipv6.txt
 	[ ! -f "$cn_v6_file" ] && \
@@ -1897,9 +3536,11 @@ _load_tproxy_cn_direct() {
 			log "Tproxy cn_direct loaded: ${_v4c} v4 + ${_v6c} v6 CIDRs (LAN CN bypass, all modes)"
 		else
 			log "WARN: tproxy cn_direct load failed: ${_nft_err}"
+			_rc=1
 		fi
 	fi
 	rm -f "$_batch"
+	return "$_rc"
 }
 
 # _cn_domain_wide_intervals: print every entry in one cache set that is
@@ -2518,10 +4159,11 @@ _cleanup_on_startup() {
 	# BEFORE any kill site.  If all conditions pass, set the adopt flag
 	# so downstream kill sites are skipped.
 	local _adopt_proxy=0
-	if _proc_alive surflare-proxy >/dev/null 2>&1 \
-	   && ss -ltn 2>/dev/null | grep -qE ':10800(\s|$)' \
-	   && nft list table inet surflare >/dev/null 2>&1 \
-	   && _inherited_proxy_responds; then
+	if [ "${SESSION_MODE:-surflare}" != "retired" ] &&
+		_proc_alive surflare-proxy >/dev/null 2>&1 &&
+		ss -ltn 2>/dev/null | grep -qE ':10800(\s|$)' &&
+		nft list table inet surflare >/dev/null 2>&1 &&
+		_inherited_proxy_responds; then
 		_adopt_proxy=1
 	fi
 
@@ -2639,10 +4281,10 @@ _cleanup_on_startup() {
 	#    startup window.  connect_vpn will restore live tproxy after
 	#    surflare-proxy is ready.  SKIPPED when adopting -- adopt path
 	#    handles restore (proxy is alive, table rebuild is safe).
-	if [ "$_adopt_proxy" -eq 0 ] && \
-	   nft list table inet sw_lan_tproxy >/dev/null 2>&1; then
-		if ! nft list chain inet sw_lan_tproxy prerouting 2>/dev/null | \
-		   grep -q 'tproxy.*10800'; then
+	if [ "${SESSION_MODE:-surflare}" != "retired" ] && [ "$_adopt_proxy" -eq 0 ] &&
+		nft list table inet sw_lan_tproxy >/dev/null 2>&1; then
+		if ! nft list chain inet sw_lan_tproxy prerouting 2>/dev/null |
+			grep -q 'tproxy.*10800'; then
 			_load_tproxy_cn_direct force
 			# _block_unreachable_doh not called here: inet surflare does
 			# not exist yet (deleted in modular teardown, recreated by
@@ -2685,9 +4327,19 @@ _cleanup_on_startup() {
 		# Skip nft delete and ip rule del -- proxy needs them intact.
 		# Killswitch is already armed from the previous instance;
 		# refresh server_ips in case relay IPs changed between restarts.
+		local _ks_rebuilt=0
 		if nft list table inet killswitch >/dev/null 2>&1; then
 			_killswitch_armed=1
+			if _killswitch_needs_install; then
+				if _install_killswitch; then
+					_killswitch_armed=1
+					_ks_rebuilt=1
+				fi
+			fi
 			_update_killswitch_server_ips
+			if [ "$_ks_rebuilt" -eq 1 ]; then
+				_setup_chnroute
+			fi
 		fi
 		_ensure_dns_enforce
 		_ensure_gmail_smtp_ks
@@ -2710,23 +4362,52 @@ _cleanup_on_startup() {
 				log "Startup: tproxy tombstoned, will restore (proxy healthy)"
 			elif command -v md5sum >/dev/null 2>&1; then
 				local _cur_md5 _saved_md5
-				_cur_md5=$(md5sum /etc/surflare-lan-tproxy.nft 2>/dev/null | awk '{print $1}')
+				_cur_md5=$(md5sum "${SURFLARE_LAN_TPROXY_NFT:-/etc/surflare-lan-tproxy.nft}" 2>/dev/null | awk '{print $1}')
 				_saved_md5=$(cat "$TPROXY_NFT_STAMP" 2>/dev/null | awk '{print $1}')
 				if [ -n "$_cur_md5" ] && [ "$_cur_md5" != "$_saved_md5" ]; then
 					_tproxy_needs_restore=1
 					log "Startup: nft file changed (md5 mismatch), will restore"
 				fi
 			fi
+			if [ "$_tproxy_needs_restore" -eq 0 ] && _tproxy_has_legacy_interval_sets; then
+				_tproxy_needs_restore=1
+				log "Startup: tproxy DNS host sets carry legacy interval flag, will restore"
+			fi
+		fi
+		local _tp_restored=0
+		if [ "$_ks_rebuilt" -eq 1 ]; then
+			if command -v _clear_zoro_restore_stamp >/dev/null 2>&1; then
+				_clear_zoro_restore_stamp
+			fi
 		fi
 		if [ "$_tproxy_needs_restore" -eq 1 ]; then
-			_restore_tproxy
+			if _restore_tproxy; then
+				_tp_restored=1
+			fi
 			_update_bypass_devices
+		elif [ "$_ks_rebuilt" -eq 1 ]; then
+			_update_bypass_devices
+		fi
+		if [ "$_ks_rebuilt" -eq 1 ] && [ "$_tp_restored" -eq 0 ]; then
+			if command -v _zoro_mode_loss_alert >/dev/null 2>&1; then
+				_zoro_mode_loss_alert || true
+			fi
 		fi
 		return 0
 	fi
 
-	log "Startup cleanup: surflare-proxy not running, flushing stale watchdog state"
-	_remove_surflare_table || return $?
+	if [ "${SESSION_MODE:-surflare}" = "retired" ]; then
+		log "Startup cleanup (retired): clearing any stale session state"
+		if nft list chain inet sw_lan_tproxy prerouting 2>/dev/null | grep -q 'tproxy.*10800'; then
+			_restore_tproxy || true
+		fi
+		if nft list chain inet surflare output 2>/dev/null | grep -qE 'mark set 0x0*1([^0-9a-fA-F]|$)|10800'; then
+			_remove_surflare_table || return $?
+		fi
+	else
+		log "Startup cleanup: surflare-proxy not running, flushing stale watchdog state"
+		_remove_surflare_table || return $?
+	fi
 	# Keep sw_lan_tproxy if it exists (tombstoned or live from a prior
 	# instance): bypass_devices/auto_bypass sets persist, and the connect
 	# flow will restore the tproxy rule via nft replace.
@@ -2749,7 +4430,9 @@ _cleanup_on_startup() {
 	# a watchdog crash mid-storm from resetting the cool state and
 	# immediately re-triggering storm protection.
 	local _cool_file="/run/surflare_watchdog.storm_cool_until"
-	if [ -f "$_cool_file" ]; then
+	if [ "${SESSION_MODE:-surflare}" = "retired" ]; then
+		rm -f "$_cool_file"
+	elif [ -f "$_cool_file" ]; then
 		local _cool_target _now _remaining
 		_cool_target=$(cat "$_cool_file" 2>/dev/null)
 		_now=$(date +%s)
@@ -2787,10 +4470,10 @@ _ensure_gmail_smtp_ks() {
 	echo "$_ks_fwd" | grep 'ip6 daddr @gmail_smtp6 tcp dport' >/dev/null && _need_v6=0
 	[ "$_need_v4" -eq 0 ] && [ "$_need_v6" -eq 0 ] && return 0
 	nft add set inet killswitch gmail_smtp \
-		'{ type ipv4_addr; flags interval, timeout; timeout 1h; }' \
+		'{ type ipv4_addr; flags timeout; timeout 1h; }' \
 		2>/dev/null || true
 	nft add set inet killswitch gmail_smtp6 \
-		'{ type ipv6_addr; flags interval, timeout; timeout 1h; }' \
+		'{ type ipv6_addr; flags timeout; timeout 1h; }' \
 		2>/dev/null || true
 	# Insert before the first reject so IPv6 SMTP is not eaten by
 	# icmpv6 addr-unreachable (that rule sits above the IPv4 reject).
@@ -2842,7 +4525,7 @@ _ensure_surflare_control_ks() {
 	echo "$_ks_fwd" | grep 'ip daddr @surflare_control accept' >/dev/null && _need=0
 	[ "$_need" -eq 0 ] && return 0
 	nft add set inet killswitch surflare_control \
-		'{ type ipv4_addr; flags interval, timeout; timeout 1h; }' \
+		'{ type ipv4_addr; flags timeout; timeout 1h; }' \
 		2>/dev/null || true
 	# Insert before the first reject so the accept is reachable.
 	_h=$(nft -a list chain inet killswitch forward 2>/dev/null | \
@@ -3035,6 +4718,9 @@ NFTEOF
 	fi
 
 	rm -f "$_ks_tmp"
+	if command -v _clear_zoro_restore_stamp >/dev/null 2>&1; then
+		_clear_zoro_restore_stamp
+	fi
 
 	# Remove boot-time lockdown if still present
 	if nft list table inet surflare_boot_lock >/dev/null 2>&1; then
@@ -3058,7 +4744,11 @@ NFTEOF
 _killswitch_needs_install() {
 	[ "$_killswitch_armed" -eq 0 ] && return 0
 	local _tables _table _self
-	_self=$(readlink -f "$0" 2>/dev/null || echo "$0")
+	if [ -n "${BUNDLE_SELF_ROOT:-}" ] && [ -f "${BUNDLE_SELF_ROOT}/usr/local/sbin/surflare_watchdog.sh" ]; then
+		_self="${BUNDLE_SELF_ROOT}/usr/local/sbin/surflare_watchdog.sh"
+	else
+		_self=$(readlink -f "$0" 2>/dev/null || echo "$0")
+	fi
 	# Presence first: a missing table and an nft that cannot answer both return
 	# non-zero from every query, and only one of them means "install it".  The
 	# table list is the cheap question that separates them.
@@ -3070,27 +4760,24 @@ _killswitch_needs_install() {
 		_killswitch_armed=0
 		return 0
 	fi
-	# Then contents.  A chain that exists with no rules looks present to
-	# anything that only checks for its header, and an empty forward chain
-	# blocks nothing, so both chains have to carry the reject that blocks.
+	# Both chains must carry their reject rules, and DNS host sets must not carry interval.
 	if ! _table=$(nft list table inet killswitch 2>/dev/null); then
 		log "WARN: could not read the killswitch table; leaving the flag alone"
 		return 1
 	fi
 	if ! printf '%s\n' "$_table" | awk '
+		/^[[:space:]]*set (cn_domain_ips|cn6_domain_ips|gmail_smtp|gmail_smtp6|surflare_control)[[:space:]]*\{/ { s = 1; d = 0 }
+		s && /(^|[[:space:];{])flags([[:space:]]|[[:space:]][^;}]*[[:space:],;])interval([[:space:],;}]|$)/ { bad = 1 }
+		s { d += gsub(/\{/, "{") - gsub(/\}/, "}"); if (d <= 0) s = 0 }
 		/^[[:space:]]*chain (forward|output)[[:space:]]*\{/ { c = $2; next }
 		c != "" && /^[[:space:]]*\}[[:space:]]*$/ { c = ""; next }
 		c != "" && /reject/ { seen[c] = 1 }
-		END { exit !(seen["forward"] && seen["output"]) }
+		END { exit !(seen["forward"] && seen["output"] && !bad) }
 	'; then
 		_killswitch_armed=0
 		return 0
 	fi
-	# Static sets, and their contents.  Presence alone is not enough: a set that
-	# still holds the addresses an older version exempted looks healthy while
-	# letting through more than this version means to.  The expected elements
-	# are read from this script's own killswitch template, so the check and the
-	# install cannot drift apart.
+	# Static sets must exist and match the expected elements in this script's template.
 	local _set _live _want
 	for _set in derp_asia ts_control; do
 		printf '%s\n' "$_table" | grep "^[[:space:]]*set ${_set}[[:space:]]*{" >/dev/null ||
@@ -3148,21 +4835,21 @@ table inet killswitch {
 	# Gmail SMTP submission IPs (smtp.gmail.com / smtp.googlemail.com).
 	# Paired with sw_lan_tproxy gmail_smtp; only tcp/465 and tcp/587
 	# are accepted below.  SmartDNS fills the set; timeout 1h.
-	set gmail_smtp  { type ipv4_addr; flags interval, timeout; timeout 1h; }
-	set gmail_smtp6 { type ipv6_addr; flags interval, timeout; timeout 1h; }
+	set gmail_smtp  { type ipv4_addr; flags timeout; timeout 1h; }
+	set gmail_smtp6 { type ipv6_addr; flags timeout; timeout 1h; }
 	# Surflare control plane (www/murk.surflare.com).  SmartDNS fills
 	# the set; paired with sw_lan_tproxy surflare_control.  Declared here
 	# so a fresh killswitch (crash path, reconnect path) accepts the
 	# control plane from the first packet instead of waiting for the next
 	# _ensure_surflare_control_ks healthy tick.
-	set surflare_control { type ipv4_addr; flags interval, timeout; timeout 1h; }
+	set surflare_control { type ipv4_addr; flags timeout; timeout 1h; }
 	# CN domain nftset: SmartDNS adds resolved IPs when a CN domain
 	# resolves to a non-CN CDN IP (Cloudflare/Akamai/etc).  Allows
 	# LAN devices to reach CN content on foreign CDN directly without
 	# routing through the VPN proxy.  Entries expire after 1h;
 	# SmartDNS re-adds on next DNS query.
-	set cn_domain_ips  { type ipv4_addr; flags interval, timeout; timeout 1h; }
-	set cn6_domain_ips { type ipv6_addr; flags interval, timeout; timeout 1h; }
+	set cn_domain_ips  { type ipv4_addr; flags timeout; timeout 1h; }
+	set cn6_domain_ips { type ipv6_addr; flags timeout; timeout 1h; }
 	set lan_ranges {
 		type ipv4_addr
 		flags interval
@@ -3277,6 +4964,154 @@ NFTEOF
 	_ntp_user=$(id -u chrony >/dev/null 2>&1 && echo chrony || echo root)
 	sed -i "s/skuid chrony/skuid $_ntp_user/" "$_ks_tmp"
 
+	# Mirror valid single-host DNS cache entries from live sw_lan_tproxy into
+	# the batch so rebuilding killswitch alone (watchdog-first deploy, prior
+	# tproxy reload, or deferred _restore_tproxy) cannot create a tp=True,
+	# ks=False forward reject blackhole. Ranges/CIDRs and unparseable comment
+	# sets are skipped; timeout 1h matches _guard_cn_domain_ranges so ks
+	# never expires before sw_lan_tproxy.
+	local _tp_live
+	if _tp_live=$(nft list table inet sw_lan_tproxy 2>/dev/null) && [ -n "$_tp_live" ]; then
+		printf '%s\n' "$_tp_live" | awk '
+			function valid_v4(ip,    a, n, k, v) {
+				n = split(ip, a, ".")
+				if (n != 4) return 0
+				for (k = 1; k <= 4; k++) {
+					if (a[k] !~ /^[0-9]+$/) return 0
+					if (length(a[k]) > 1 && substr(a[k], 1, 1) == "0") return 0
+					v = a[k] + 0
+					if (v < 0 || v > 255) return 0
+				}
+				return 1
+			}
+			function valid_v6(ip,    tmp, dc, parts, np, left, right, nl, nr, k, has_v4) {
+				if (ip !~ /^[0-9a-fA-F:.]+$/ || index(ip, ":") == 0) return 0
+				if (index(ip, ":::") > 0) return 0
+				tmp = ip
+				dc = gsub(/::/, "::", tmp)
+				if (dc > 1) return 0
+				has_v4 = (index(ip, ".") > 0)
+				if (dc == 1) {
+					np = split(ip, parts, "::")
+					nl = (parts[1] == "") ? 0 : split(parts[1], left, ":")
+					nr = (parts[2] == "") ? 0 : split(parts[2], right, ":")
+					if (parts[1] != "" && (parts[1] ~ /^:/ || parts[1] ~ /:$/)) return 0
+					if (parts[2] != "" && (parts[2] ~ /^:/ || parts[2] ~ /:$/)) return 0
+					for (k = 1; k <= nl; k++) {
+						if (left[k] !~ /^[0-9a-fA-F]+$/ || length(left[k]) > 4) return 0
+					}
+					for (k = 1; k <= nr; k++) {
+						if (has_v4 && k == nr) {
+							if (!valid_v4(right[k])) return 0
+						} else {
+							if (right[k] !~ /^[0-9a-fA-F]+$/ || length(right[k]) > 4) return 0
+						}
+					}
+					return (nl + nr + (has_v4 ? 1 : 0) <= 7)
+				}
+				if (ip ~ /^:/ || ip ~ /:$/) return 0
+				np = split(ip, left, ":")
+				if (has_v4) {
+					if (np != 7 || !valid_v4(left[7])) return 0
+					for (k = 1; k <= 6; k++) {
+						if (left[k] !~ /^[0-9a-fA-F]+$/ || length(left[k]) > 4) return 0
+					}
+					return 1
+				}
+				if (np != 8) return 0
+				for (k = 1; k <= 8; k++) {
+					if (left[k] !~ /^[0-9a-fA-F]+$/ || length(left[k]) > 4) return 0
+				}
+				return 1
+			}
+			{
+				if (in_set && in_q && ($0 ~ /^[[:space:]]*(set|chain)[[:space:]]+[A-Za-z0-9_]+[[:space:]]*\{/ || $0 ~ /^\}$/)) {
+					in_set = 0
+					in_q = 0
+				}
+				if (!in_set) {
+					if ($0 !~ /^[[:space:]]*set (cn_domain_ips|cn6_domain_ips|gmail_smtp|gmail_smtp6|surflare_control)[[:space:]]*\{/)
+						next
+					sname = $0
+					sub(/^[[:space:]]*set[[:space:]]+/, "", sname)
+					sub(/[[:space:]\{].*$/, "", sname)
+					in_set = 1
+					in_q = 0
+					set_d = 0
+					set_buf = ""
+					set_bad = 0
+				}
+				line = $0
+				len = length(line)
+				out = ""
+				bad_q = 0
+				pos = 1
+				while (pos <= len) {
+					ch = substr(line, pos, 1)
+					if (in_q) {
+						if (ch == "\\") {
+							bad_q = 1
+							pos += (pos < len) ? 2 : 1
+							continue
+						}
+						if (ch == "\"") {
+							in_q = 0
+						}
+						pos++
+						continue
+					}
+					if (ch == "#")
+						break
+					if (ch == "\"") {
+						ctx = set_buf " " out
+						if (ctx !~ /(^|[[:space:]])comment[[:space:]]+$/)
+							bad_q = 1
+						out = out " qstr "
+						in_q = 1
+						pos++
+						continue
+					}
+					out = out ch
+					pos++
+				}
+				if (in_set) {
+					if (bad_q) set_bad = 1
+					set_buf = set_buf " " out
+					tmp_d = out
+					set_d += gsub(/\{/, "{", tmp_d) - gsub(/\}/, "}", tmp_d)
+					if (set_d <= 0 && !in_q) {
+						if (!set_bad && match(set_buf, /(^|[[:space:];\{])elements[[:space:]]*=[[:space:]]*\{/)) {
+							rest = substr(set_buf, RSTART + RLENGTH)
+							ci = index(rest, "}")
+							if (ci > 0) {
+								ebody = substr(rest, 1, ci - 1)
+								if (ebody ~ /qstr[[:space:]]+[^,[:space:]]/)
+									ebody = ""
+								nel = split(ebody, items, ",")
+								is_v6 = (sname == "cn6_domain_ips" || sname == "gmail_smtp6")
+								for (idx = 1; idx <= nel; idx++) {
+									e = items[idx]
+									sub(/^[[:space:]]+/, "", e)
+									sub(/[[:space:]]+$/, "", e)
+									if (e == "" || index(e, "-") > 0 || index(e, "/") > 0) continue
+									nt = split(e, tok, /[[:space:]]+/)
+									ip = tok[1]
+									if (nt > 1 && tok[2] !~ /^(timeout|expires|counter|comment)$/) continue
+									ok_ip = is_v6 ? valid_v6(ip) : valid_v4(ip)
+									if (ok_ip && !((sname SUBSEP ip) in seen_ip)) {
+										seen_ip[sname SUBSEP ip] = 1
+										printf "add element inet killswitch %s { %s timeout 1h }\n", sname, ip
+									}
+								}
+							}
+						}
+						in_set = 0
+					}
+				}
+			}
+		' >>"$_ks_tmp"
+	fi
+
 	# The error text is captured inside the locked call: re-running the load to
 	# see it again would write the same table outside the lock, which is the one
 	# thing this lock exists to prevent.
@@ -3330,6 +5165,9 @@ NFTEOF
 	fi
 	log "Kill switch installed (inet killswitch, policy drop, ntp-user=$_ntp_user)"
 	rm -f "$_ks_tmp"
+	if command -v _clear_zoro_restore_stamp >/dev/null 2>&1; then
+		_clear_zoro_restore_stamp
+	fi
 
 	# Remove boot-time lockdown now that killswitch is armed.
 	# surflare-bootlock (S18) blocks LAN overseas traffic during the boot
@@ -3544,7 +5382,7 @@ _tombstone_tproxy() {
 	while IFS= read -r _line; do
 		[ -z "$_line" ] && continue
 		_handle=${_line##* }
-		if echo "$_line" | grep -q 'meta l4proto tcp'; then
+		if echo "$_line" | grep -Eq 'meta l4proto (tcp|6)'; then
 			nft replace rule inet sw_lan_tproxy prerouting handle "$_handle" \
 				iifname "br-lan" meta l4proto tcp \
 				reject with tcp reset 2>/dev/null && \
@@ -3585,13 +5423,17 @@ EOF
 # listener to the explicit on --repair path. A failed -- or impossible -- restore
 # raises a page. Runs both after a rebuild and on the healthy tick.
 _zoro_mode_loss_alert() {
-	[ -s "$ZORO_STATE_FILE" ] || return 0
-	[ "$(tr -d ' \r' < "$ZORO_STATE_FILE")" = on ] || return 0
+	local _stamp_dir="${ZORO_ALERT_STAMP_DIR:-/run/surflare}" _stamp _stamp_lock _loss_msg
+	while [ "$_stamp_dir" != "/" ] && [ "${_stamp_dir%/}" != "$_stamp_dir" ]; do _stamp_dir="${_stamp_dir%/}"; done
+	[ -n "$_stamp_dir" ] || _stamp_dir="/"
+	if [ ! -s "$ZORO_STATE_FILE" ] || [ "$(tr -d ' \r' < "$ZORO_STATE_FILE")" != on ]; then
+		[ -L "$_stamp_dir" ] || [ -L "$_stamp_dir/zoro_mode_restore.stamp" ] || rm -f "$_stamp_dir/zoro_mode_restore.stamp" 2>/dev/null || true
+		declare -F _resolve_first_fault_episode >/dev/null 2>&1 && _resolve_first_fault_episode "zoro_mode"
+		return 0
+	fi
 	_zoro_bin="${ZORO_EXIT_BIN:-/usr/bin/zoro-exit}"
 	_zoro_missing="data rule"
 	if [ -x "$_zoro_bin" ]; then
-		# The CLI owns table absence versus read failure. Do not bypass its
-		# deferred verdict with presence-only checks in this consumer.
 		_zoro_status_rc=0
 		_zoro_status=$(timeout -k 1 "${ZORO_RESTORE_TIMEOUT:-25}" "$_zoro_bin" status \
 			2>/dev/null 9>&- 200>&-) || _zoro_status_rc=$?
@@ -3620,192 +5462,277 @@ _zoro_mode_loss_alert() {
 		fi
 	fi
 	if [ -z "$_zoro_missing" ]; then
-		rm -f "${ZORO_ALERT_STAMP_DIR:-/run/surflare}/zoro_busy.count" 2>/dev/null || true
+		[ -L "$_stamp_dir" ] || { [ -L "$_stamp_dir/zoro_busy.count" ] || rm -f "$_stamp_dir/zoro_busy.count" 2>/dev/null; [ -L "$_stamp_dir/zoro_mode_restore.stamp" ] || rm -f "$_stamp_dir/zoro_mode_restore.stamp" 2>/dev/null; } || true
+		declare -F _resolve_first_fault_episode >/dev/null 2>&1 && _resolve_first_fault_episode "zoro_mode"
 		return 0
 	fi
+	declare -F _capture_first_fault >/dev/null 2>&1 && _capture_first_fault "ZORO_MODE_LOST" "zoro_mode" "missing=${_zoro_missing}"
 	if [ -x "$_zoro_bin" ]; then
-		_zoro_rstamp="${ZORO_ALERT_STAMP_DIR:-/run/surflare}/zoro_mode_restore.stamp"
+		_zoro_rstamp="$_stamp_dir/zoro_mode_restore.stamp"
 		_zoro_rage=86400
-		mkdir -p "${ZORO_ALERT_STAMP_DIR:-/run/surflare}" 2>/dev/null || true
 		_zoro_rnow=$(date +%s)
-		[ -f "$_zoro_rstamp" ] \
-			&& _zoro_rage=$((_zoro_rnow - $(stat -c %Y "$_zoro_rstamp" 2>/dev/null || echo 0)))
-		# A backwards clock step leaves the stamp in the future; treat a
-		# negative age as stale and restore now instead of stalling
-		# restore and page for the whole skew (same rebase idiom as
-		# _zoro_uplink_alert below).
-		[ "$_zoro_rage" -lt 0 ] && _zoro_rage=86400
+		if [ ! -L "$_stamp_dir" ] && mkdir -p "$_stamp_dir" 2>/dev/null; then
+			[ -f "$_zoro_rstamp" ] && [ ! -L "$_zoro_rstamp" ] \
+				&& _zoro_rage=$((_zoro_rnow - $(stat -c %Y "$_zoro_rstamp" 2>/dev/null || echo 0)))
+			[ "$_zoro_rage" -lt 0 ] && _zoro_rage=86400
+		fi
 		if [ "$_zoro_rage" -lt 300 ]; then
 			log "Zoro restore suppressed (${_zoro_rage}s < 300s)"
-			return 0
-		fi
-		if ! date +%s > "$_zoro_rstamp" 2>/dev/null; then
+			[ "$(cat "$_zoro_rstamp" 2>/dev/null)" = "failed" ] || return 0
+		elif [ -L "$_stamp_dir" ] || [ -L "$_zoro_rstamp" ] || ! printf 'failed\n' > "$_zoro_rstamp" 2>/dev/null; then
 			log "WARN: cannot write $_zoro_rstamp; skipping auto-restore this cycle"
 		else
-		# A manual off in this window wins: re-read before invoking.
-		[ "$(tr -d ' \r' < "$ZORO_STATE_FILE" 2>/dev/null)" = on ] || {
-			log "Zoro switch turned off while restoring; honoring it"
-			return 0
-		}
-		log "WARN: Zoro switch incomplete (missing: $_zoro_missing); restoring via zoro-exit ensure"
-		_zoro_rc=0
-		# Bound the helper and close the daemon's singleton descriptors. ensure
-		# rechecks intent under its own lock; service recovery is separate.
-		# ensure repairs and reports; it reads the request file under its own lock
-		# so a person's off still wins, and it never starts the service or probes
-		# the uplink -- this daemon owns those decisions.
-		_zoro_out=$(timeout -k 1 "${ZORO_RESTORE_TIMEOUT:-25}" "$_zoro_bin" ensure \
-			2>/dev/null 9>&- 200>&-) || _zoro_rc=$?
-		_zoro_health=$(printf '%s\n' "$_zoro_out" | sed -n 's/^health=//p' | head -1)
-		_zoro_why=$(printf '%s\n' "$_zoro_out" | sed -n 's/^reason=//p' | head -1)
-		if [ "$_zoro_rc" -eq 0 ]; then
-			case "$_zoro_health" in
-			repaired) log "Zoro primary restored (was missing: $_zoro_missing)" ;;
-			ok) log "Zoro ensure confirmed the switch is healthy" ;;
-			off) log "Zoro restore skipped: the switch is off" ;;
-			cleaned) log "Zoro leftovers removed: the switch is off" ;;
-			*) log "WARN: invalid ensure verdict; leaving state unknown"; return 0 ;;
-			esac
-			case "$_zoro_why" in
-			'' | none) : ;;
-			*) log "ensure reported: $_zoro_why" ;;
-			esac
-			rm -f "${ZORO_ALERT_STAMP_DIR:-/run/surflare}/zoro_busy.count" 2>/dev/null || true
-			return 0
-		fi
-		if [ "$_zoro_rc" -eq 4 ]; then
-			case "$_zoro_health:$_zoro_why" in
-			deferred:xray)
-				# ensure remains side-effect-free for services; recovery is an
-				# explicit on --repair call that rechecks intent under its lock.
-				_zoro_rc=0
-				_zoro_recovery=$(timeout -k 1 25 "$_zoro_bin" on --repair \
-					2>/dev/null 9>&- 200>&-) || _zoro_rc=$?
-				if [ "$_zoro_rc" -eq 0 ]; then
-					case "$_zoro_recovery" in
-					*health=off*) log "Zoro listener recovery skipped: switch off" ;;
-					*health=repaired*) log "Zoro listener recovered through on --repair" ;;
-					*) _zoro_rc=1; log "WARN: invalid listener recovery verdict" ;;
-					esac
-					if [ "$_zoro_rc" -eq 0 ]; then
-						rm -f "${ZORO_ALERT_STAMP_DIR:-/run/surflare}/zoro_busy.count"
-						return 0
-					fi
+			[ "$(tr -d ' \r' < "$ZORO_STATE_FILE" 2>/dev/null)" = on ] || {
+				[ -L "$_stamp_dir" ] || [ -L "$_zoro_rstamp" ] || rm -f "$_zoro_rstamp" 2>/dev/null || true
+				declare -F _resolve_first_fault_episode >/dev/null 2>&1 && _resolve_first_fault_episode "zoro_mode"
+				log "Zoro switch turned off while restoring; honoring it"
+				return 0
+			}
+			log "WARN: Zoro switch incomplete (missing: $_zoro_missing); restoring via zoro-exit ensure"
+			_zoro_rc=0
+			_zoro_out=$(timeout -k 1 "${ZORO_RESTORE_TIMEOUT:-25}" "$_zoro_bin" ensure \
+				2>/dev/null 9>&- 200>&-) || _zoro_rc=$?
+			_zoro_health=$(printf '%s\n' "$_zoro_out" | sed -n 's/^health=//p' | head -1)
+			_zoro_why=$(printf '%s\n' "$_zoro_out" | sed -n 's/^reason=//p' | head -1)
+			if [ "$_zoro_rc" -eq 0 ]; then
+				case "$_zoro_health" in
+				repaired) log "Zoro primary restored (was missing: $_zoro_missing)" ;;
+				ok) log "Zoro ensure confirmed the switch is healthy" ;;
+				off)
+					declare -F _resolve_first_fault_episode >/dev/null 2>&1 && _resolve_first_fault_episode "zoro_mode"
+					log "Zoro restore skipped: the switch is off"
+					;;
+				cleaned)
+					declare -F _resolve_first_fault_episode >/dev/null 2>&1 && _resolve_first_fault_episode "zoro_mode"
+					log "Zoro leftovers removed: the switch is off"
+					;;
+				*) [ -L "$_stamp_dir" ] || [ -L "$_zoro_rstamp" ] || rm -f "$_zoro_rstamp" 2>/dev/null || true; log "WARN: invalid ensure verdict; leaving state unknown"; return 0 ;;
+				esac
+				case "$_zoro_why" in '' | none) : ;; *) log "ensure reported: $_zoro_why" ;; esac
+				[ -L "$_stamp_dir" ] || [ -L "$_stamp_dir/zoro_busy.count" ] || rm -f "$_stamp_dir/zoro_busy.count" 2>/dev/null || true
+				if [ "$_zoro_health" = off ] || [ "$_zoro_health" = cleaned ]; then
+					[ -L "$_stamp_dir" ] || [ -L "$_zoro_rstamp" ] || rm -f "$_zoro_rstamp" 2>/dev/null || true
+				else
+					[ -L "$_stamp_dir" ] || [ -L "$_zoro_rstamp" ] || printf 'ok\n' >"$_zoro_rstamp" 2>/dev/null || true
 				fi
-				_zoro_why=xray
-				;;
-			deferred:no-table)
-				log "Zoro restore deferred: table rebuild in progress"
-				;;
-			busy:*) _zoro_why=lock ;;
-			*) _zoro_why=invalid-verdict ;;
-			esac
-			_zoro_busy_file="${ZORO_ALERT_STAMP_DIR:-/run/surflare}/zoro_busy.count"
-			_zoro_busy=0
-			_zoro_cause=""
-			if [ -f "$_zoro_busy_file" ]; then
-				read -r _zoro_cause _zoro_busy < "$_zoro_busy_file" || true
-			fi
-			case "$_zoro_busy" in '' | *[!0-9]*) _zoro_busy=0 ;; esac
-			[ "$_zoro_cause" = "$_zoro_why" ] || _zoro_busy=0
-			_zoro_busy=$((_zoro_busy + 1))
-			printf '%s %s\n' "$_zoro_why" "$_zoro_busy" > "$_zoro_busy_file" 2>/dev/null || true
-			if [ "$_zoro_busy" -lt 20 ] && [ "$_zoro_rc" -eq 4 ]; then
-				log "Zoro restore deferred: $_zoro_why"
-				rm -f "$_zoro_rstamp" 2>/dev/null || true
 				return 0
 			fi
-			log "WARN: Zoro restore stuck: cause=$_zoro_why attempts=$_zoro_busy"
-		fi
-		if [ "$_zoro_rc" -eq 3 ]; then
-			log "Zoro ensure state unknown; leaving it alone"
-			rm -f "$_zoro_rstamp"
-			return 0
-		fi
-		case "$_zoro_rc" in
-		124 | 137 | 143) rm -f "$_zoro_rstamp" ;;
-		esac
-		log "WARN: zoro-exit ensure failed (rc=$_zoro_rc reason=${_zoro_why:-unknown}); paging"
+			if [ "$_zoro_rc" -eq 4 ]; then
+				case "$_zoro_health:$_zoro_why" in
+				deferred:xray)
+					_zoro_rc=0
+					_zoro_recovery=$(timeout -k 1 25 "$_zoro_bin" on --repair \
+						2>/dev/null 9>&- 200>&-) || _zoro_rc=$?
+					if [ "$_zoro_rc" -eq 0 ]; then
+						case "$_zoro_recovery" in
+						*health=off*)
+							[ -L "$_stamp_dir" ] || [ -L "$_zoro_rstamp" ] || rm -f "$_zoro_rstamp" 2>/dev/null || true
+							declare -F _resolve_first_fault_episode >/dev/null 2>&1 && _resolve_first_fault_episode "zoro_mode"
+							log "Zoro listener recovery skipped: switch off"
+							;;
+						*health=repaired*)
+							[ -L "$_stamp_dir" ] || [ -L "$_zoro_rstamp" ] || printf 'ok\n' >"$_zoro_rstamp" 2>/dev/null || true
+							log "Zoro listener recovered through on --repair"
+							;;
+						*) _zoro_rc=1; log "WARN: invalid listener recovery verdict" ;;
+						esac
+						if [ "$_zoro_rc" -eq 0 ]; then
+							[ -L "$_stamp_dir" ] || [ -L "$_stamp_dir/zoro_busy.count" ] || rm -f "$_stamp_dir/zoro_busy.count"
+							return 0
+						fi
+					fi
+					_zoro_why=xray
+					;;
+				deferred:no-table) log "Zoro restore deferred: table rebuild in progress" ;;
+				busy:*) _zoro_why=lock ;;
+				*) _zoro_why=invalid-verdict ;;
+				esac
+				_zoro_busy_file="$_stamp_dir/zoro_busy.count"
+				_zoro_busy=0
+				_zoro_cause=""
+				[ -f "$_zoro_busy_file" ] && [ ! -L "$_zoro_busy_file" ] && read -r _zoro_cause _zoro_busy < "$_zoro_busy_file" || true
+				case "$_zoro_busy" in '' | *[!0-9]*) _zoro_busy=0 ;; esac
+				[ "$_zoro_cause" = "$_zoro_why" ] || _zoro_busy=0
+				_zoro_busy=$((_zoro_busy + 1))
+				[ -L "$_stamp_dir" ] || [ -L "$_zoro_busy_file" ] || printf '%s %s\n' "$_zoro_why" "$_zoro_busy" > "$_zoro_busy_file" 2>/dev/null || true
+				if [ "$_zoro_busy" -lt 20 ] && [ "$_zoro_rc" -eq 4 ]; then
+					log "Zoro restore deferred: $_zoro_why"
+					rm -f "$_zoro_rstamp" 2>/dev/null || true
+					return 0
+				fi
+				log "WARN: Zoro restore stuck: cause=$_zoro_why attempts=$_zoro_busy"
+			fi
+			if [ "$_zoro_rc" -eq 3 ]; then
+				log "Zoro ensure state unknown; leaving it alone"
+				rm -f "$_zoro_rstamp"
+				return 0
+			fi
+			case "$_zoro_rc" in 124 | 137 | 143) rm -f "$_zoro_rstamp" ;; esac
+			log "WARN: zoro-exit ensure failed (rc=$_zoro_rc reason=${_zoro_why:-unknown}); paging"
 		fi
 	else
 		log "WARN: $_zoro_bin not installed; cannot restore the Zoro switch automatically"
 	fi
 
-	# Bypass the global 600s limiter: the reconnect alert that precedes this
-	# restore would otherwise swallow the one page that matters. Keep a
-	# private one-hour stamp so a rebuild loop cannot spam.
-	local _stamp_dir="${ZORO_ALERT_STAMP_DIR:-/run/surflare}"
-	local _stamp="${_stamp_dir}/zoro_mode_lost.stamp"
-	local _now _age=86400
-	mkdir -p "$_stamp_dir" 2>/dev/null || true
-	_now=$(date +%s)
-	[ -f "$_stamp" ] && _age=$((_now - $(stat -c %Y "$_stamp" 2>/dev/null || echo 0)))
-	if [ "$_age" -lt 3600 ]; then
-		log "Zoro mode-loss alert suppressed (${_age}s < 3600s)"
-		return 0
+	_stamp="${_stamp_dir}/zoro_mode_lost.stamp"
+	_stamp_lock="${_stamp}.lock"
+	if [ "${SESSION_MODE:-surflare}" = "retired" ]; then
+		_loss_msg='LAN tproxy was rebuilt and the watchdog could not restore the Zoro switch (zoro-exit missing, failed, or timed out).\nSESSION_MODE=retired: non-CN LAN TCP is fail-closed via the surflare-retired reject anchor (no Surflare fallback). Investigate with zoro-exit check, then re-apply: zoro-exit on'
+	else
+		_loss_msg='LAN tproxy was rebuilt and the watchdog could not restore the Zoro switch (zoro-exit missing, failed, or timed out).\nData has fallen back to Surflare :10800. Investigate with zoro-exit check, then re-apply: zoro-exit on'
 	fi
-	date +%s > "$_stamp" 2>/dev/null || true
-	log "WARN: Zoro primary mode lost after tproxy rebuild; re-run zoro-exit on"
 	(
-		_deliver_alert "surflare: Zoro primary mode lost" \
-			"$(printf '%b' 'LAN tproxy was rebuilt and the watchdog could not restore the Zoro switch (zoro-exit missing, failed, or timed out).\nData has fallen back to Surflare :10800. Investigate with zoro-exit check, then re-apply: zoro-exit on')" \
-			"yes" "fault:zoro-mode-lost"
+		umask 0077
+		local _locked=0 _lock_rc _sent_at _age _now
+		if [ ! -L "$_stamp_dir" ] && [ ! -L "$_stamp_lock" ] && [ ! -L "$_stamp" ] && mkdir -p "$_stamp_dir" 2>/dev/null && command -v flock >/dev/null 2>&1; then
+			if { exec 7>>"$_stamp_lock"; } 2>/dev/null; then
+				chmod 600 "$_stamp_lock" 2>/dev/null || true
+				_lock_rc=0; flock -n 7 || _lock_rc=$?
+				case "$_lock_rc" in
+				0) _locked=1 ;;
+				1) exit 0 ;;
+				*) log "WARN: Zoro mode-loss lock failed; delivery will not be suppressed" ;;
+				esac
+			else
+				log "WARN: cannot open Zoro alert lock; delivery will not be suppressed"
+			fi
+		else
+			log "WARN: Zoro alert state unavailable; delivery will not be suppressed"
+		fi
+		if [ "$_locked" -eq 1 ] && [ -f "$_stamp" ] && [ ! -L "$_stamp" ]; then
+			_sent_at=$(stat -c %Y "$_stamp" 2>/dev/null) || _sent_at=0
+			case "$_sent_at" in '' | *[!0-9]*) _sent_at=0 ;; *) _sent_at=$((10#$_sent_at)) ;; esac
+			_now=$(date +%s)
+			case "$_now" in '' | *[!0-9]*) _now=0 ;; *) _now=$((10#$_now)) ;; esac
+			_age=$((_now - _sent_at))
+			if [ "$_age" -ge 0 ] && [ "$_age" -lt "${ZORO_MODE_LOSS_SUPPRESS:-3600}" ]; then
+				log "Zoro mode-loss alert suppressed (${_age}s < ${ZORO_MODE_LOSS_SUPPRESS:-3600}s)"
+				exit 0
+			fi
+		fi
+		log "WARN: Zoro primary mode lost after tproxy rebuild; re-run zoro-exit on"
+		if _deliver_alert "surflare: Zoro primary mode lost" "$(printf '%b' "$_loss_msg")" "yes" "fault:zoro-mode-lost"; then
+			if [ "$_locked" -eq 1 ] && { [ -L "$_stamp" ] || ! touch "$_stamp" 2>/dev/null; }; then
+				log "WARN: Zoro mode-loss alert sent but success stamp could not be saved"
+			fi
+		else
+			log "WARN: Zoro mode-loss alert delivery failed; retry on the next check"
+			exit 1
+		fi
 	) 9>&- 200>&- &
 }
 # While the operator asked for Zoro and the rule is still in the chain, a
 # dead SOCKS uplink is a different fault from a missing rule. Report it.
 # Do not invoke the manual switch. Returning to Surflare stays an operator action.
 _zoro_uplink_alert() {
-	[ -s "$ZORO_STATE_FILE" ] || return 0
-	[ "$(tr -d ' \r' < "$ZORO_STATE_FILE")" = on ] || return 0
-	nft list chain inet sw_lan_tproxy prerouting >/dev/null 2>&1 || {
+	if [ ! -s "$ZORO_STATE_FILE" ] || [ "$(tr -d ' \r' < "$ZORO_STATE_FILE")" != on ]; then
+		declare -F _resolve_first_fault_episode >/dev/null 2>&1 && _resolve_first_fault_episode "zoro_uplink"
+		return 0
+	fi
+	local _zoro_chain _expect
+	_zoro_chain=$(nft list chain inet sw_lan_tproxy prerouting 2>/dev/null) || {
 		log "WARN: cannot inspect sw_lan_tproxy; Zoro uplink unknown"
 		return 0
 	}
-	nft list chain inet sw_lan_tproxy prerouting 2>/dev/null \
-		| grep -F 'comment "zoro-exit"' >/dev/null 2>&1 || return 0
+	_expect="iifname \"br-lan\" meta nfproto ipv4 meta l4proto tcp"
+	_expect="$_expect tproxy ip to :${ZORO_TPROXY_PORT:-7895}"
+	_expect="$_expect meta mark set ${ZORO_TPROXY_MARK:-0x00000002}"
+	_expect="$_expect ct mark set 0x00000200 accept comment \"zoro-exit\""
+	printf '%s\n' "$_zoro_chain" | awk '{
+		while (gsub(/(^|[[:space:]])(counter( name "[^"]*")?( packets [0-9]+ bytes [0-9]+)?|log( (prefix "[^"]*"|level (emerg|alert|crit|err|warn|notice|info|debug)|group [0-9]+|snaplen [0-9]+|queue-threshold [0-9]+|flags (all|skuid|ether|ip options|tcp (sequence|options|sequence,options))(,(all|skuid|ether|ip options|tcp (sequence|options|sequence,options)))*))*)([[:space:]]|$)/, " ")) {}
+		gsub(/(^|[[:space:]])meta[[:space:]]+l4proto[[:space:]]+6([[:space:]]|$)/, " meta l4proto tcp ")
+		$1 = $1; print
+	}' | grep -Fx "$_expect" >/dev/null 2>&1 || {
+		declare -F _resolve_first_fault_episode >/dev/null 2>&1 && _resolve_first_fault_episode "zoro_uplink"
+		return 0
+	}
 	local _now _last
 	_now=$(date +%s)
+	case "$_now" in '' | *[!0-9]*) _now=0 ;; *) _now=$((10#$_now)) ;; esac
 	_last=${_zoro_uplink_last:-0}
-	# A backwards clock leaves the last probe time in the future.
-	# Rebase onto now so the probe is not starved until wall time catches up.
+	case "$_last" in '' | *[!0-9]*) _last=0 ;; *) _last=$((10#$_last)) ;; esac
 	if [ "$_last" -gt "$_now" ]; then
 		_last=0
 	fi
 	[ $((_now - _last)) -ge "${ZORO_UPLINK_INTERVAL:-300}" ] || return 0
-	local _code
+	local _code _curl_exit=0
 	_code=$(curl -sS --max-time "${ZORO_PROBE_TIMEOUT:-8}" \
 		--socks5-hostname "127.0.0.1:${ZORO_SOCKS_PORT:-7890}" \
 		-o /dev/null -w '%{http_code}' \
 		-- "${ZORO_PROBE_URL:-https://www.gstatic.com/generate_204}" \
-		2>/dev/null) || _code=000
-	case "$_code" in
-	''|*[!0-9]*) _code=000 ;;
-	esac
+		2>/dev/null) || _curl_exit=$?
+	[ "$_curl_exit" -eq 0 ] || _code=000
+	case "$_code" in '' | *[!0-9]*) _code=000 ;; esac
 	_zoro_uplink_last=$_now
 	case "$_code" in
-	200|204) return 0 ;;
-	esac
-	local _stamp_dir="${ZORO_ALERT_STAMP_DIR:-/run/surflare}"
-	local _stamp="${_stamp_dir}/zoro_uplink_down.stamp"
-	local _age=86400
-	mkdir -p "$_stamp_dir" 2>/dev/null || true
-	[ -f "$_stamp" ] && _age=$((_now - $(stat -c %Y "$_stamp" 2>/dev/null || echo 0)))
-	# A stamp mtime in the future is not a recent page.
-	if [ "$_age" -lt 0 ]; then
-		_age=86400
-	fi
-	if [ "$_age" -lt "${ZORO_UPLINK_SUPPRESS:-3600}" ]; then
-		log "Zoro uplink alert suppressed (${_age}s < ${ZORO_UPLINK_SUPPRESS:-3600}s)"
+	200 | 204)
+		if declare -F _resolve_first_fault_episode >/dev/null 2>&1; then
+			_resolve_first_fault_episode "zoro_uplink"
+		fi
 		return 0
+		;;
+	esac
+	local _result="HTTP ${_code} (curl exit ${_curl_exit})"
+	if declare -F _capture_first_fault >/dev/null 2>&1; then
+		_capture_first_fault "ZORO_UPLINK_DOWN" "zoro_uplink" "$_result"
 	fi
-	date +%s > "$_stamp" 2>/dev/null || true
-	log "WARN: Zoro uplink probe HTTP ${_code}; rule left in place"
+	local _stamp_dir="${ZORO_ALERT_STAMP_DIR:-/run/surflare}" _uplink_msg _stamp
+	while [ "$_stamp_dir" != "/" ] && [ "${_stamp_dir%/}" != "$_stamp_dir" ]; do
+		_stamp_dir="${_stamp_dir%/}"
+	done
+	[ -n "$_stamp_dir" ] || _stamp_dir="/"
+	_stamp="${_stamp_dir}/zoro_uplink_down.stamp"
+	if [ "${SESSION_MODE:-surflare}" = "retired" ]; then
+		_uplink_msg="Zoro SOCKS probe returned ${_result}.\nThe manual rule is still present.\nSESSION_MODE=retired: running zoro-exit off leaves non-CN traffic fail-closed (no Surflare fallback).\nWatchdog left the rule in place."
+	else
+		_uplink_msg="Zoro SOCKS probe returned ${_result}.\nThe manual rule is still present.\nOperator action: return to Surflare by hand\nWatchdog left the rule in place."
+	fi
 	(
-		_deliver_alert "surflare: Zoro uplink down" \
-			"$(printf '%b' "Zoro SOCKS probe returned HTTP ${_code}.\\nThe manual rule is still present.\\nOperator action: return to Surflare by hand\\nWatchdog left the rule in place.")" \
-			"yes" "fault:zoro-uplink-down"
+		umask 0077
+		local _locked=0 _lock_rc _sent_at _age
+		if [ ! -L "$_stamp_dir" ] && [ ! -L "$_stamp" ] && mkdir -p "$_stamp_dir" 2>/dev/null && command -v flock >/dev/null 2>&1; then
+			if { exec 7<"$_stamp_dir"; } 2>/dev/null; then
+				_lock_rc=0
+				flock -n 7 || _lock_rc=$?
+				case "$_lock_rc" in
+				0) _locked=1 ;;
+				1) exit 0 ;;
+				*) log "WARN: Zoro alert lock failed; delivery will not be suppressed" ;;
+				esac
+			else
+				log "WARN: cannot open Zoro alert directory; delivery will not be suppressed"
+			fi
+		else
+			log "WARN: Zoro alert state unavailable; delivery will not be suppressed"
+		fi
+		if [ "$_locked" -eq 1 ] && [ -f "$_stamp" ] && [ ! -L "$_stamp" ]; then
+			_sent_at=$(stat -c %Y "$_stamp" 2>/dev/null) || _sent_at=0
+			case "$_sent_at" in '' | *[!0-9]*) _sent_at=0 ;; *) _sent_at=$((10#$_sent_at)) ;; esac
+			_now=$(date +%s)
+			case "$_now" in '' | *[!0-9]*) _now=0 ;; *) _now=$((10#$_now)) ;; esac
+			_age=$((_now - _sent_at))
+			if [ "$_age" -ge 0 ] && [ "$_age" -lt "${ZORO_UPLINK_SUPPRESS:-3600}" ]; then
+				log "Zoro uplink alert suppressed (${_age}s < ${ZORO_UPLINK_SUPPRESS:-3600}s)"
+				exit 0
+			fi
+		fi
+		log "WARN: Zoro uplink probe ${_result}; rule left in place"
+		if _deliver_alert "surflare: Zoro uplink down" "$(printf '%b' "$_uplink_msg")" "yes" "fault:zoro-uplink-down"; then
+			if [ "$_locked" -eq 1 ] && { [ -L "$_stamp" ] || ! touch "$_stamp" 2>/dev/null; }; then
+				log "WARN: Zoro alert sent but success stamp could not be saved"
+			fi
+		else
+			log "WARN: Zoro uplink alert delivery failed; retry on the next probe"
+			exit 1
+		fi
 	) 9>&- 200>&- &
+}
+
+_poll_zoro_monitors_once() {
+	[ "${_zoro_polled_this_cycle:-0}" -eq 0 ] || return 0
+	_zoro_polled_this_cycle=1
+	_zoro_uplink_alert degraded
+	_zoro_mode_loss_alert degraded
 }
 # Serialise the enrolled nft writes with zoro-exit. Each call owns a subshell:
 # descriptors and redirections cannot escape into the daemon. Only the bounded
@@ -3857,9 +5784,9 @@ NFT_REMOVE
 }
 
 _restore_tproxy() {
-	local _lan_tproxy_nft="/etc/surflare-lan-tproxy.nft"
-	if [ ! -f "$_lan_tproxy_nft" ]; then
-		log "WARN: $_lan_tproxy_nft not found, cannot restore tproxy"
+	local _lan_tproxy_nft="${SURFLARE_LAN_TPROXY_NFT:-/etc/surflare-lan-tproxy.nft}"
+	if [ ! -f "$_lan_tproxy_nft" ] || [ ! -r "$_lan_tproxy_nft" ] || [ ! -s "$_lan_tproxy_nft" ]; then
+		log "WARN: $_lan_tproxy_nft missing, unreadable, or empty, cannot restore tproxy"
 		return 1
 	fi
 	# Snapshot bypass sets before destroy so they survive the reload.
@@ -3875,10 +5802,62 @@ _restore_tproxy() {
 	# Prepend destroy so the load is atomic: old table removed and new
 	# table created in one nft -f transaction.
 	local _restore_tmp="/tmp/tproxy_restore_$$.nft"
-	{
-		printf 'destroy table inet sw_lan_tproxy\n'
-		cat "$_lan_tproxy_nft"
-	} > "$_restore_tmp"
+	if _session_mode_is_retired; then
+		{
+			printf 'destroy table inet sw_lan_tproxy\n'
+			awk '
+				{
+					line = $0
+					if (sub(/\\$/, "", line)) {
+						buf = buf (buf == "" ? "" : "\n") $0
+						joined = joined " " line
+						next
+					}
+					full_raw = (buf == "" ? $0 : buf "\n" $0)
+					full_join = joined " " $0
+					buf = ""; joined = ""
+					if (full_join ~ /tproxy ip to :10800/) {
+						print "        iifname \"br-lan\" meta nfproto ipv4 meta l4proto tcp reject with tcp reset comment \"surflare-retired\""
+					} else {
+						print full_raw
+					}
+				}
+				END {
+					if (buf != "") {
+						if (joined ~ /tproxy ip to :10800/) {
+							print "        iifname \"br-lan\" meta nfproto ipv4 meta l4proto tcp reject with tcp reset comment \"surflare-retired\""
+						} else {
+							print buf
+						}
+					}
+				}
+			' "$_lan_tproxy_nft"
+		} >"$_restore_tmp" || {
+			rm -f "$_restore_tmp"
+			log "WARN: failed to generate retired restore batch from $_lan_tproxy_nft"
+			return 1
+		}
+		if ! grep -Eq '^[[:space:]]*table[[:space:]]+inet[[:space:]]+sw_lan_tproxy([[:space:]{]|$)' "$_restore_tmp" ||
+			! grep -q 'comment "surflare-retired"' "$_restore_tmp"; then
+			rm -f "$_restore_tmp"
+			log "WARN: retired transform of $_lan_tproxy_nft missing table or surflare-retired anchor, aborting restore"
+			return 1
+		fi
+	else
+		{
+			printf 'destroy table inet sw_lan_tproxy\n'
+			cat "$_lan_tproxy_nft"
+		} >"$_restore_tmp" || {
+			rm -f "$_restore_tmp"
+			log "WARN: failed to read $_lan_tproxy_nft for restore"
+			return 1
+		}
+		if ! grep -Eq '^[[:space:]]*table[[:space:]]+inet[[:space:]]+sw_lan_tproxy([[:space:]{]|$)' "$_restore_tmp"; then
+			rm -f "$_restore_tmp"
+			log "WARN: $_lan_tproxy_nft missing sw_lan_tproxy table declaration, aborting restore"
+			return 1
+		fi
+	fi
 	local _nft_err _load_ok=0 _load_rc=0
 	_nft_err=$(nft_apply_locked "LAN tproxy restore" nft -f "$_restore_tmp" 2>&1) || _load_rc=$?
 	if [ "$_load_rc" -eq 0 ]; then
@@ -3897,7 +5876,11 @@ _restore_tproxy() {
 	fi
 	# Only a verified load is reported as restored; the log used to appear
 	# before this check, so a missing table printed success and failure.
-	log "LAN tproxy restored (fresh load from ${_lan_tproxy_nft})"
+	if _session_mode_is_retired; then
+		log "LAN tproxy restored in retired mode (fresh load from ${_lan_tproxy_nft})"
+	else
+		log "LAN tproxy restored (fresh load from ${_lan_tproxy_nft})"
+	fi
 	# Restore saved bypass IPs immediately to close the rebuild gap.
 	# _update_bypass_devices will overwrite these on the next connect,
 	# but until then bypass devices keep their exemption.
@@ -3912,6 +5895,9 @@ _restore_tproxy() {
 	if [ -n "$_saved_auto" ]; then
 		nft add element inet sw_lan_tproxy auto_bypass \
 			"{ $_saved_auto }" 2>/dev/null || true
+	fi
+	if [ "$_load_ok" -eq 1 ] && command -v _clear_zoro_restore_stamp >/dev/null 2>&1; then
+		_clear_zoro_restore_stamp
 	fi
 	# Reload CN CIDRs: destroy+reload above empties cn_direct/cn6_direct.
 	# Without this, all LAN traffic goes through VPN proxy (no CN bypass).
@@ -3928,6 +5914,59 @@ _restore_tproxy() {
 	fi
 }
 
+# Remove zoro_mode_restore.stamp after rebuilding killswitch so the next
+# _zoro_mode_loss_alert check restores mark-0x2 DNS accept without waiting 300s.
+_clear_zoro_restore_stamp() {
+	local _zs_dir="${ZORO_ALERT_STAMP_DIR:-/run/surflare}"
+	while [ "$_zs_dir" != "/" ] && [ "${_zs_dir%/}" != "$_zs_dir" ]; do
+		_zs_dir="${_zs_dir%/}"
+	done
+	if [ ! -L "$_zs_dir" ] && [ ! -L "${_zs_dir}/zoro_mode_restore.stamp" ]; then
+		rm -f "${_zs_dir}/zoro_mode_restore.stamp" 2>/dev/null || true
+	fi
+}
+
+# True when live sw_lan_tproxy still has legacy interval flags on any of the 5
+# dynamic DNS host-cache sets AND the on-disk template is a regular readable
+# non-empty file defining table inet sw_lan_tproxy and all 5 distinct sets
+# without interval or duplicate declarations.
+_tproxy_has_legacy_interval_sets() {
+	local _tp_sets _tp_nft
+	_tp_sets=$(nft list table inet sw_lan_tproxy 2>/dev/null) || return 1
+	[ -n "$_tp_sets" ] || return 1
+	printf '%s\n' "$_tp_sets" | awk '
+		/^[[:space:]]*set (cn_domain_ips|cn6_domain_ips|gmail_smtp|gmail_smtp6|surflare_control)[[:space:]]*\{/ { s = 1; d = 0 }
+		s && /(^|[[:space:];{])flags([[:space:]]|[[:space:]][^;}]*[[:space:],;])interval([[:space:],;}]|$)/ { bad = 1 }
+		s { d += gsub(/\{/, "{") - gsub(/\}/, "}"); if (d <= 0) s = 0 }
+		END { exit !bad }
+	' || return 1
+	_tp_nft="${SURFLARE_LAN_TPROXY_NFT:-/etc/surflare-lan-tproxy.nft}"
+	if [ ! -f "$_tp_nft" ] || [ ! -r "$_tp_nft" ] || [ ! -s "$_tp_nft" ]; then
+		return 1
+	fi
+	grep -Eq '^[[:space:]]*table[[:space:]]+inet[[:space:]]+sw_lan_tproxy([[:space:]{]|$)' "$_tp_nft" || return 1
+	awk '
+		{ c = $0; sub(/#.*/, "", c) }
+		c ~ /^[[:space:]]*set (cn_domain_ips|cn6_domain_ips|gmail_smtp|gmail_smtp6|surflare_control)[[:space:]]*\{/ {
+			if (!s) {
+				n = c
+				sub(/^[[:space:]]*set[[:space:]]+/, "", n)
+				sub(/[[:space:]\{].*$/, "", n)
+				if (n in seen) dup = 1
+				seen[n] = 1
+			}
+			s = 1; d = 0
+		}
+		s && c ~ /(^|[[:space:];{])flags([[:space:]]|[[:space:]][^;}]*[[:space:],;])interval([[:space:],;}]|$)/ { bad = 1 }
+		s { d += gsub(/\{/, "{", c) - gsub(/\}/, "}", c); if (d <= 0) s = 0 }
+		END {
+			cnt = 0
+			for (k in seen) cnt++
+			exit !(cnt == 5 && !dup && !bad && d == 0)
+		}
+	' "$_tp_nft"
+}
+
 # True when the LAN tproxy table is missing (first connect) OR exists
 # without any tproxy rule in prerouting -- the tombstone shape.  A
 # proxy-death tombstone replaces the tproxy rules with REJECT, and if no
@@ -3938,7 +5977,12 @@ _restore_tproxy() {
 # 'tproxy.*10800' pattern is the same one _tombstone_tproxy matches on.
 _lan_tproxy_needs_restore() {
 	nft list table inet sw_lan_tproxy >/dev/null 2>&1 || return 0
-	if ! nft list chain inet sw_lan_tproxy prerouting 2>/dev/null | grep -q 'tproxy.*10800'; then
+	if [ "${SESSION_MODE:-surflare}" = "retired" ]; then
+		local _pre
+		_pre=$(nft list chain inet sw_lan_tproxy prerouting 2>/dev/null) || return 0
+		printf '%s\n' "$_pre" | grep -q 'tproxy.*10800' && return 0
+		printf '%s\n' "$_pre" | awk '/iifname "br-lan"/ && /meta l4proto (tcp|6)([[:space:]]|$)/ && /reject/ && /comment "surflare-retired"/ { found=1 } END { exit !found }' || return 0
+	elif ! nft list chain inet sw_lan_tproxy prerouting 2>/dev/null | grep -q 'tproxy.*10800'; then
 		return 0
 	fi
 	# Template drift: a hot-replaced /etc/surflare-lan-tproxy.nft
@@ -3951,6 +5995,7 @@ _lan_tproxy_needs_restore() {
 	if [ $((_now - _last)) -ge 3600 ] && command -v md5sum >/dev/null 2>&1; then
 		_tproxy_md5_check_ts=$_now
 		_cur=$(md5sum /etc/surflare-lan-tproxy.nft 2>/dev/null | awk '{print $1}')
+		[ -n "${SURFLARE_LAN_TPROXY_NFT:-}" ] && _cur=$(md5sum "$SURFLARE_LAN_TPROXY_NFT" 2>/dev/null | awk '{print $1}')
 		# cat first, same as the startup compare: awk of an empty
 		# path reads stdin and would stall the health tick.
 		_saved=$(cat "$TPROXY_NFT_STAMP" 2>/dev/null | awk '{print $1}')
@@ -3959,7 +6004,130 @@ _lan_tproxy_needs_restore() {
 			return 0
 		fi
 	fi
+	# Guarded with command -v for single-function awk extraction in test_tombstone_restore.sh.
+	if command -v _tproxy_has_legacy_interval_sets >/dev/null 2>&1 && _tproxy_has_legacy_interval_sets; then
+		log "tproxy DNS host sets carry legacy interval flag, reloading"
+		return 0
+	fi
 	return 1
+}
+
+_tproxy_cn_direct_needs_load() {
+	[ "${SESSION_MODE:-surflare}" = "retired" ] || return 1
+	nft list table inet sw_lan_tproxy >/dev/null 2>&1 || return 1
+	if ! nft list set inet sw_lan_tproxy cn_direct 2>/dev/null | grep -q 'elements' &&
+		{
+			{
+				[ -f /etc/surflare/cn_ipv4.txt ] && [ -n "$(
+					log() { :; }
+					_filter_prefixes /etc/surflare/cn_ipv4.txt 4
+				)" ]
+			} ||
+				{
+					[ -f /etc/surflare/cn_ipv4_extra.txt ] && [ -n "$(
+						log() { :; }
+						_filter_prefixes /etc/surflare/cn_ipv4_extra.txt 4
+					)" ]
+				}
+		}; then
+		return 0
+	fi
+	if ! nft list set inet sw_lan_tproxy cn6_direct 2>/dev/null | grep -q 'elements' &&
+		[ -f /etc/surflare/cn_ipv6.txt ] &&
+		[ -n "$(
+			log() { :; }
+			_filter_prefixes /etc/surflare/cn_ipv6.txt 6
+		)" ]; then
+		return 0
+	fi
+	return 1
+}
+
+_cn_direct_retry_due() {
+	local _cur="$1" _now="$2" _backoff="${CN_DIRECT_RETRY_BACKOFF:-300}" _age
+	[ -z "${_cn_direct_fail_mtime:-}" ] && return 0
+	[ "$_cur" != "$_cn_direct_fail_mtime" ] && return 0
+	_age=$((_now - ${_cn_direct_fail_at:-0}))
+	[ "$_age" -lt 0 ] || [ "$_age" -ge "$_backoff" ]
+}
+
+_retired_substrate_needs_install() {
+	nft list table inet surflare >/dev/null 2>&1 || return 0
+	local _out _pre
+	_out=$(nft list chain inet surflare output 2>/dev/null) || return 0
+	_pre=$(nft list chain inet surflare prerouting 2>/dev/null) || return 0
+	printf '%s\n' "$_out" | grep -q 'type route hook output priority mangle' || return 0
+	printf '%s\n' "$_pre" | grep -q 'type filter hook prerouting priority mangle' || return 0
+	printf '%s\n' "$_out" | grep -qE 'mark set 0x0*1([^0-9a-fA-F]|$)|(^|[^0-9])10800([^0-9]|$)' && return 0
+	printf '%s\n' "$_out" | grep -q 'oifname "lo" accept' || return 0
+	printf '%s\n' "$_out" | grep -q 'meta mark 0x0*ff accept' || return 0
+	printf '%s\n' "$_out" | grep -q 'fib daddr type local accept' || return 0
+	printf '%s\n' "$_out" | grep -q 'ip daddr @cn_output accept' || return 0
+	printf '%s\n' "$_out" | grep -qE 'meta nfproto ipv4 meta l4proto (tcp|6) meta mark set 0x0*2 accept' || return 0
+	return 1
+}
+
+_ensure_retired_substrate() {
+	while ip rule del fwmark 0x1 lookup 100 2>/dev/null; do :; done
+	while ip -6 rule del fwmark 0x1 lookup 100 2>/dev/null; do :; done
+	if [ "${1:-}" = "force" ] || _retired_substrate_needs_install; then
+		local _sub_tmp
+		_sub_tmp=$(mktemp /tmp/retired_substrate.XXXXXX) || {
+			log "WARN: retired surflare substrate mktemp failed"
+			return 1
+		}
+		if ! cat >"$_sub_tmp" <<'NFTEOF'; then
+destroy table inet surflare
+table inet surflare {
+	set cn_output {
+		type ipv4_addr
+		flags interval
+	}
+	set lan_ranges {
+		type ipv4_addr
+		flags interval
+		elements = {
+			10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16,
+			172.16.0.0/12, 192.168.0.0/16
+		}
+	}
+	chain output {
+		type route hook output priority mangle; policy accept;
+		oifname "lo" accept
+		meta mark 0x000000ff accept
+		fib daddr type local accept
+		ip daddr @lan_ranges accept
+		ip daddr { 224.0.0.0/4, 255.255.255.255 } accept
+		ip daddr @cn_output accept
+		meta nfproto ipv4 meta l4proto tcp meta mark set 0x00000002 accept
+	}
+	chain prerouting {
+		type filter hook prerouting priority mangle; policy accept;
+	}
+}
+NFTEOF
+			rm -f "$_sub_tmp"
+			log "WARN: retired surflare substrate temp write failed"
+			return 1
+		fi
+		local _sub_err _sub_rc=0
+		_sub_err=$(nft_apply_locked "retired surflare substrate" nft -f "$_sub_tmp" 2>&1) || _sub_rc=$?
+		rm -f "$_sub_tmp"
+		if [ "$_sub_rc" -ne 0 ]; then
+			log "WARN: retired surflare substrate install failed (rc=$_sub_rc): ${_sub_err:-no output}"
+			return "$_sub_rc"
+		fi
+		log "Retired substrate installed (inet surflare type route)"
+		if command -v _clear_zoro_restore_stamp >/dev/null 2>&1; then
+			_clear_zoro_restore_stamp
+		fi
+		_exempt_cn_output "${1:-}"
+		_block_unreachable_doh
+		nft list table inet sw_lan_tproxy >/dev/null 2>&1 && _zoro_mode_loss_alert
+		return 0
+	fi
+	_exempt_cn_output "${1:-}"
+	_block_unreachable_doh
 }
 
 # Enter storm-protection cooldown. Called from the three storm trigger
@@ -4032,6 +6200,12 @@ _enter_storm_cooldown() {
 		storm_sleep_pid=$!; wait "$storm_sleep_pid"; storm_sleep_pid=""
 		_storm_remaining=$(( _storm_remaining - _storm_sleep ))
 		[ "$run_health_check_now" = 1 ] && break
+		if declare -F _zoro_uplink_alert >/dev/null 2>&1; then
+			_zoro_uplink_alert degraded
+		fi
+		if declare -F _zoro_mode_loss_alert >/dev/null 2>&1; then
+			_zoro_mode_loss_alert degraded
+		fi
 		if [ "$_storm_remaining" -gt 0 ]; then
 			# Cooldown exists to stop a flapping reconnect loop.  It must
 			# not outlive the tunnel: when someone (the GUI, tui-supervisor)
@@ -4127,27 +6301,166 @@ _enter_storm_cooldown() {
 #   1. BYPASS_LAN_DEVICES: explicit space-separated IPs
 #   2. BYPASS_LAN_MACS_FILE: one MAC per line; IP resolved from dhcp.leases
 #
-# Configure MACs in /etc/surflare/bypass-macs.conf (bypass-macs.conf.example).
-# The MAC-based path re-resolves IPs on every VPN connect, so devices work
-# regardless of DHCP reassignment.
-_update_bypass_devices() {
-	nft list table inet sw_lan_tproxy >/dev/null 2>&1 || return 0
+# An empty result is authoritative only after a successful read. dnsmasq
+# rewrites leases in place, so defer recent or visibly changing snapshots.
+# The standard epoch-based lease format uses zero for an infinite lease.
+_bypass_ipv4_desired() {
+	local mac_file=$1 macs="" leases=/dev/null before after now ips
+	if [ -n "$mac_file" ]; then
+		[ -f "$mac_file" ] || return 1
+		before=$(stat -Lc '%d:%i:%s:%y:%z' "$mac_file" 2>/dev/null) || return 1
+		macs=$(LC_ALL=C awk '
+			{sub(/\r$/, ""); sub(/#.*/, "")}
+			NF && $1 !~ /^([[:xdigit:]]{2}:){5}[[:xdigit:]]{2}$/ {exit 1}
+			NF {print tolower($1)}
+		' "$mac_file" 2>/dev/null) || return 1
+		after=$(stat -Lc '%d:%i:%s:%y:%z' "$mac_file" 2>/dev/null) || return 1
+		[ "$before" = "$after" ] || return 1
+	fi
+	now=$(date +%s) || return 1
+	[[ $now =~ ^[0-9]+$ ]] || return 1
+	if [ -n "$macs" ]; then
+		leases=/tmp/dhcp.leases
+		[ -f "$leases" ] || return 1
+		before=$(stat -Lc '%Y:%d:%i:%s:%y:%z' "$leases" 2>/dev/null) || return 1
+		# Whole-second mtime: a difference of one may be only milliseconds.
+		# Handle negative age (mtime in the future after a backwards NTP step)
+		# by waiting 2s from first observation rather than stalling until wall
+		# time overtakes the future timestamp.
+		local _f_state="/run/surflare_bypass_leases_future" _l_mtime="${before%%:*}" _f_seen="" _f_sig=""
+		if ((now >= _l_mtime)); then
+			[ -e "$_f_state" ] && rm -f "$_f_state" 2>/dev/null || true
+			((now - _l_mtime >= 2)) || return 1
+		else
+			[ -f "$_f_state" ] && read -r _f_seen _f_sig <"$_f_state" 2>/dev/null || true
+			if [ "$_f_sig" != "$before" ] || [[ ! $_f_seen =~ ^[0-9]+$ ]] ||
+				((now < _f_seen)); then
+				printf '%s %s\n' "$now" "$before" >"$_f_state" 2>/dev/null || true
+				return 1
+			fi
+			((now - _f_seen >= 2)) || return 1
+		fi
+	fi
+	ips=$(LC_ALL=C awk -v fixed="$BYPASS_LAN_DEVICES" -v macs="$macs" \
+		-v now="$now" '
+		function ipv4(ip, parts, i) {
+			if (split(ip, parts, /[.]/) != 4) return 0
+			for (i = 1; i <= 4; i++) {
+				if (parts[i] !~ /^(0|[1-9][0-9]?[0-9]?)$/ || parts[i] + 0 > 255)
+					return 0
+			}
+			return 1
+		}
+		BEGIN {
+			n = split(fixed, addrs, /[[:space:]]+/)
+			for (i = 1; i <= n; i++) {
+				if (addrs[i] == "") continue
+				if (!ipv4(addrs[i])) exit 1
+				print addrs[i]
+			}
+			n = split(macs, addrs, /\n/)
+			for (i = 1; i <= n; i++) bypass[addrs[i]] = 1
+		}
+		!NF || $1 ~ /^(duid|agent-info|vendorclass)$/ {next}
+		NF != 5 || $1 !~ /^[0-9]+$/ {exit 1}
+		$2 ~ /^T?[0-9]+$/ && $3 ~ /:/ {next} # DHCPv6
+		!ipv4($3) {exit 1}
+		($1 + 0 == 0 || $1 + 0 > now) && tolower($2) in bypass {print $3}
+	' "$leases" 2>/dev/null) || return 1
+	if [ -n "$macs" ]; then
+		after=$(stat -Lc '%Y:%d:%i:%s:%y:%z' "$leases" 2>/dev/null) || return 1
+		[ "$before" = "$after" ] || return 1
+	fi
+	printf '%s' "$ips"
+}
 
-	local all_ips="" ip_csv mac ip line
-	# Source 1: explicit IPs
-	if [ -n "$BYPASS_LAN_DEVICES" ]; then
-		ip_csv=$(echo "$BYPASS_LAN_DEVICES" | xargs | tr ' ' ',')
-		[ -n "$ip_csv" ] && all_ips="$ip_csv"
+_bypass_ipv4_members() {
+	local listing
+	listing=$(nft -j list set "$@" 2>/dev/null) || return 1
+	jq -er --arg family "$1" --arg table "$2" --arg name "$3" '
+		[.nftables[].set | select(.family == $family and .table == $table
+			and .name == $name and .type == "ipv4_addr")]
+		| if length == 1 then .[0] else error("set missing") end
+		| if has("elem") then .elem else [] end
+		| map(if type == "object" then .elem.val else . end
+			| if type == "string" and test("^[0-9]{1,3}(\\.[0-9]{1,3}){3}$")
+			  then . else error("invalid IPv4 member") end)
+		| unique | join(",")
+	' <<<"$listing" 2>/dev/null
+}
+
+_bypass_ipv4_union() {
+	jq -nr --arg a "$1" --arg b "$2" '($a + "," + $b)
+		| split(",") | map(select(length > 0)) | unique | join(",")'
+}
+
+_reconcile_bypass_ipv4() {
+	local listing tables ingress source="" auto wanted mirrored current destination
+	local family table name want mac_file="" batch=""
+	local -a targets=('inet sw_lan_tproxy bypass_devices')
+	listing=$(nft -j list tables 2>/dev/null) || return 1
+	tables=$(jq -er '.nftables | map(.table // empty | .family + "/" + .name
+		| select(. == "inet/sw_lan_tproxy" or . == "inet/killswitch"
+			or . == "ip/dns_enforce")) | join(" ")' \
+		<<<"$listing" 2>/dev/null) || return 1
+	[[ " $tables " == *" inet/sw_lan_tproxy "* ]] || return 0
+	ingress=$(_bypass_ipv4_members inet sw_lan_tproxy bypass_devices) || return 1
+	if [[ -e "$BYPASS_LAN_MACS_FILE" || -L "$BYPASS_LAN_MACS_FILE" ]]; then
+		mac_file=$BYPASS_LAN_MACS_FILE
 	fi
-	# Source 2: MACs from file, resolved via dhcp.leases
-	if [ -f "$BYPASS_LAN_MACS_FILE" ] && [ -f /tmp/dhcp.leases ]; then
-		while IFS= read -r line; do
-			mac=$(echo "$line" | awk '{print tolower($1)}' | tr -d '\r')
-			case "$mac" in '#'*|'') continue ;; esac
-			ip=$(awk -v m="$mac" 'tolower($2)==m{print $3;exit}' /tmp/dhcp.leases)
-			[ -n "$ip" ] && all_ips="${all_ips:+$all_ips,}$ip"
-		done < "$BYPASS_LAN_MACS_FILE"
+	if [ -n "$mac_file$BYPASS_LAN_DEVICES" ]; then
+		source=$(_bypass_ipv4_desired "$mac_file") || return 1
+		wanted=$(jq -nr --arg src "$source" '$src | split("\n")
+			| map(select(length > 0)) | unique | join(",")') || return 1
+	else
+		# With no configured source, keep manual ingress entries and still
+		# sync dynamic bypass to the consumers.
+		wanted=$ingress
 	fi
+	auto=$(_bypass_ipv4_members inet sw_lan_tproxy auto_bypass) || return 1
+	mirrored=$(_bypass_ipv4_union "$wanted" "$auto") || return 1
+	if [[ " $tables " == *" inet/killswitch "* ]]; then
+		targets+=('inet killswitch bypass_src')
+	fi
+	if [[ " $tables " == *" ip/dns_enforce "* ]]; then
+		targets+=('ip dns_enforce vpn_bypass')
+	fi
+	for destination in "${targets[@]}"; do
+		read -r family table name <<<"$destination"
+		if [ "$name" = bypass_devices ]; then
+			current=$ingress
+			want=$wanted
+		else
+			current=$(_bypass_ipv4_members "$family" "$table" "$name") || return 1
+			want=$mirrored
+			if [ "$name" = bypass_src ] && [ -z "$mac_file$BYPASS_LAN_DEVICES" ]; then
+				# Keep manual forwarding exceptions while syncing manual ingress and dynamic bypass.
+				want=$(_bypass_ipv4_union "$mirrored" "$current") || return 1
+			fi
+		fi
+		[ "$current" = "$want" ] && continue
+		batch+="flush set $destination"$'\n'
+		if [ -n "$want" ]; then
+			batch+="add element $destination { $want }"$'\n'
+		fi
+	done
+	if [ -n "$batch" ]; then
+		# Commit changed sets together. If a set disappears, retry
+		# from fresh reads on the next eligible tick.
+		nft_apply_locked 'IPv4 device bypass' nft -f - <<<"$batch" \
+			>/dev/null 2>&1 || return 1
+	fi
+	# Explicit refresh also needs to know when configured IPv4 sources
+	# reconciled cleanly (including empty-source revocation). Do not print addresses.
+	if [ -n "$mac_file$BYPASS_LAN_DEVICES" ]; then
+		printf 'resolved\n'
+	fi
+}
+
+_update_bypass_devices() {
+	local mac line resolved4
+	resolved4=$(_reconcile_bypass_ipv4) || log 'WARN: IPv4 device bypass refresh deferred'
+	nft list table inet sw_lan_tproxy >/dev/null 2>&1 || return 0
 	# IPv6: resolve bypass MACs to GUA addresses via neighbor table.
 	# Link-local (fe80::) excluded: tproxy only matches routable addresses.
 	local all_v6=""
@@ -4168,95 +6481,102 @@ _update_bypass_devices() {
 			[ -n "$_v6" ] && all_v6="${all_v6:+$all_v6,}$(echo "$_v6" | tr '\n' ',' | sed 's/,$//')"
 		done < "$BYPASS_LAN_MACS_FILE"
 	fi
-	# Repopulate bypass_devices6 only when something resolved.  Flushing it
-	# first, before knowing that, emptied it on every resolve-nothing call.
+	# Keep sw_lan_tproxy/bypass_devices6 paired with killswitch/bypass_src6
+	# whenever IPv6 neighbors resolved or configured IPv4 sources reconciled cleanly.
 	if [ -n "$all_v6" ]; then
+		all_v6=$(printf '%s\n' "$all_v6" | tr ',' '\n' | awk 'NF && !seen[$0]++ {printf "%s%s", (c++ ? "," : ""), $0}')
+	fi
+	if [ -n "$all_v6$resolved4" ]; then
 		nft flush set inet sw_lan_tproxy bypass_devices6 2>/dev/null || true
-		nft add element inet sw_lan_tproxy bypass_devices6 "{ $all_v6 }" 2>/dev/null || \
-			log "WARN: bypass_devices6 update failed (${all_v6})"
+		if [ -n "$all_v6" ]; then
+			nft add element inet sw_lan_tproxy bypass_devices6 "{ $all_v6 }" 2>/dev/null || \
+				log "WARN: bypass_devices6 update failed (${all_v6})"
+		fi
 	fi
 
-	# Nothing resolved.  Leave the sets alone.  Flushing them here would
-	# empty bypass_devices, and the main-loop guard refills that set
-	# whenever it is empty, so the flush would run again every cycle
-	# until a MAC resolves.  Stale entries are cleared on the next call
-	# that does resolve something: that path flushes before it refills.
-	if [ -z "$all_ips" ] && [ -z "$all_v6" ]; then
-		_sync_dns_enforce_bypass
-		return 0
-	fi
-	# Deduplicate, then replace the set.  The flush stays on this side of
-	# the resolve-nothing return above: flushing before we know whether
-	# anything resolved emptied the set, and the main-loop guard refilled
-	# it again every cycle.
-	if [ -n "$all_ips" ]; then
-		all_ips=$(echo "$all_ips" | tr ',' '\n' | sort -u | paste -sd,)
-		nft flush set inet sw_lan_tproxy bypass_devices 2>/dev/null || true
-		nft add element inet sw_lan_tproxy bypass_devices "{ $all_ips }" 2>/dev/null || \
-			log "WARN: bypass_devices update failed (${all_ips})"
-	fi
-	# Sync bypass device IPs + auto_bypass IPs into killswitch bypass_src
-	# so their non-CN traffic is accepted (not rejected/logged).
-	# Atomic flush+add via nft -f: bypass_src is never empty mid-update.
-	if nft list table inet killswitch >/dev/null 2>&1; then
-		local _auto_ips
-		_auto_ips=$(nft list set inet sw_lan_tproxy auto_bypass 2>/dev/null \
-			| grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' | paste -sd,)
-		local _all_bypass=""
-		[ -n "$all_ips" ] && _all_bypass="$all_ips"
-		if [ -n "$_auto_ips" ]; then
-			_all_bypass="${_all_bypass:+$_all_bypass,}$_auto_ips"
-		fi
-		{
-			printf 'flush set inet killswitch bypass_src\n'
-			[ -n "$_all_bypass" ] && \
-				printf 'add element inet killswitch bypass_src { %s }\n' "$_all_bypass"
-		} | nft -f - 2>/dev/null || \
-			log "WARN: killswitch bypass_src atomic sync failed"
-		# IPv6: sync bypass_devices6 to killswitch bypass_src6
+	if [ -n "$all_v6$resolved4" ] && nft list table inet killswitch >/dev/null 2>&1; then
 		{
 			printf 'flush set inet killswitch bypass_src6\n'
-			[ -n "$all_v6" ] && \
+			if [ -n "$all_v6" ]; then
 				printf 'add element inet killswitch bypass_src6 { %s }\n' "$all_v6"
+			fi
 		} | nft -f - 2>/dev/null || true
 	fi
-	_sync_dns_enforce_bypass
+	return 0
 }
 
-# Sync auto_bypass + bypass_devices IPs to dns_enforce vpn_bypass set.
-# Devices running their own VPN use non-router DNS; without this exemption,
-# dns_enforce rejects their DNS queries and breaks their connectivity.
-# Called after _update_bypass_devices and periodically from the main loop
-# (auto_bypass is kernel-managed with 5m timeout, new devices can appear
-# between reconnects).
-_sync_dns_enforce_bypass() {
-	local _dns_ips="" _static _auto
-	_static=$(nft list set inet sw_lan_tproxy bypass_devices 2>/dev/null \
-		| grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' | paste -sd,)
-	[ -n "$_static" ] && _dns_ips="$_static"
-	_auto=$(nft list set inet sw_lan_tproxy auto_bypass 2>/dev/null \
-		| grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' | paste -sd,)
-	[ -n "$_auto" ] && _dns_ips="${_dns_ips:+$_dns_ips,}$_auto"
-	_dns_ips=$(echo "$_dns_ips" | tr ',' '\n' | sort -u | paste -sd,)
-
-	# Sync to dns_enforce vpn_bypass (DNS exemption for VPN devices).
-	# Atomic flush+add via nft -f to avoid a window where bypass devices'
-	# DNS queries are rejected between the flush and the add.
-	if nft list table ip dns_enforce >/dev/null 2>&1; then
-		{
-			printf 'flush set ip dns_enforce vpn_bypass\n'
-			[ -n "$_dns_ips" ] && \
-				printf 'add element ip dns_enforce vpn_bypass { %s }\n' "$_dns_ips"
-		} | nft -f - 2>/dev/null || \
-			log "WARN: dns_enforce vpn_bypass sync failed"
-	fi
-
-	# Sync auto_bypass IPs to killswitch bypass_src so the forward chain
-	# reject rule does not block their non-CN traffic.  bypass_devices are
-	# already in bypass_src via _update_bypass_devices; only auto_bypass
-	# needs periodic re-sync here (devices join/leave on 5-min timeout).
-	if [ -n "$_auto" ] && nft list table inet killswitch >/dev/null 2>&1; then
-		nft add element inet killswitch bypass_src "{ $_auto }" 2>/dev/null || true
+_reconcile_bypass_ipv6() {
+	local _live6 _want6 _all_live6 _mac _macs="" _hit _have6 _havek _ok6 _okk _pat _ws _hs _hk _ls _miss_t _miss_k _a
+	if { [ -f "$BYPASS_LAN_MACS_FILE" ] || [ -n "$BYPASS_LAN_DEVICES" ]; } &&
+		nft list table inet sw_lan_tproxy >/dev/null 2>&1; then
+		if [ -f "$BYPASS_LAN_MACS_FILE" ]; then
+			_macs=$(LC_ALL=C awk '
+				{sub(/\r$/, ""); sub(/#.*/, "")}
+				NF && $1 !~ /^([[:xdigit:]]{2}:){5}[[:xdigit:]]{2}$/ {exit 1}
+				NF {print tolower($1)}
+			' "$BYPASS_LAN_MACS_FILE" 2>/dev/null) || return 0
+		fi
+		_have6=$(nft list set inet sw_lan_tproxy bypass_devices6 2>/dev/null) && _ok6=1 || _ok6=0
+		_havek=$(nft list set inet killswitch bypass_src6 2>/dev/null) && _okk=1 || _okk=0
+		_pat='([0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}(\.[0-9]{1,3}){0,4}'
+		_have6=$(printf '%s\n' "$_have6" | grep -oE "$_pat" || true)
+		_havek=$(printf '%s\n' "$_havek" | grep -oE "$_pat" || true)
+		_hs=$(echo "$_have6" | tr ' ' '\n' | grep . | sort -u | tr '\n' ' ' || true)
+		_hk=$(echo "$_havek" | tr ' ' '\n' | grep . | sort -u | tr '\n' ' ' || true)
+		if [ -z "$_macs" ]; then
+			[ -n "$_hs$_hk" ] && _update_bypass_devices
+			return 0
+		fi
+		_live6=$(ip -6 neigh show dev br-lan 2>/dev/null | awk '
+			tolower($1) ~ /^fe80/ { next }
+			{
+				line = " " toupper($0) " "
+				if (line !~ / (REACHABLE|STALE|DELAY|PROBE) /)
+					next
+				for (i = 1; i < NF; i++)
+					if (tolower($i) == "lladdr") addr[tolower($(i+1))] = addr[tolower($(i+1))] " " $1
+			}
+			END { for (m in addr) print m, addr[m] }' || true)
+		_want6=""
+		for _mac in $_macs; do
+			_hit=$(echo "$_live6" | awk -v m="$_mac" '$1==m{$1=""; print}')
+			[ -n "$_hit" ] && _want6="$_want6 $_hit"
+		done
+		_all_live6=$(echo "$_live6" | awk '{$1=""; print}')
+		_ws=$(echo "$_want6" | tr ' ' '\n' | grep . | sort -u | tr '\n' ' ' || true)
+		_ls=$(echo "$_all_live6" | tr ' ' '\n' | grep . | sort -u | tr '\n' ' ' || true)
+		for _a in $_hs $_hk; do
+			case " $_ls " in
+			*" $_a "*)
+				case " $_ws " in
+				*" $_a "*) ;;
+				*)
+					_update_bypass_devices
+					return 0
+					;;
+				esac
+				;;
+			esac
+		done
+		# Each set is filled on its own.  An address can be in the tproxy
+		# set and still missing from the killswitch set, and the forward
+		# chain rejects it there.
+		_miss_t=""
+		_miss_k=""
+		for _a in $_ws; do
+			case " $_hs " in *" $_a "*) ;; *) _miss_t="$_miss_t $_a" ;; esac
+			case " $_hk " in *" $_a "*) ;; *) _miss_k="$_miss_k $_a" ;; esac
+		done
+		if [ "$_ok6" = 1 ] && [ -n "$_miss_t" ]; then
+			log "bypass_devices6 missing $_miss_t"
+			nft add element inet sw_lan_tproxy bypass_devices6 \
+				"{ $(echo $_miss_t | tr ' ' ',') }" 2>/dev/null ||
+				log "WARN: bypass_devices6 add failed ($_miss_t)"
+		fi
+		if [ "$_okk" = 1 ] && [ -n "$_miss_k" ]; then
+			nft add element inet killswitch bypass_src6 \
+				"{ $(echo $_miss_k | tr ' ' ',') }" 2>/dev/null || true
+		fi
 	fi
 }
 
@@ -4562,6 +6882,9 @@ _recover_fw4() {
 		log "fw4 unhealthy but restart cooldown active, skipping"
 		return 1
 	fi
+	if declare -F _capture_first_fault >/dev/null 2>&1; then
+		_capture_first_fault "FW4_MASQUERADE_MISSING" "fw4" "srcnat_wan_masquerade_missing"
+	fi
 	_fw4_last_restart_ts=$_now
 	log "WARN: fw4 masquerade missing, attempting reload"
 	# Reload refreshes fw4's own table without flushing the entire
@@ -4569,6 +6892,9 @@ _recover_fw4() {
 	# tables, breaking VPN until the watchdog reconnects (~60s outage).
 	if timeout 20 /etc/init.d/firewall reload >/dev/null 2>&1 && _check_fw4_health; then
 		log "fw4 reload recovered masquerade"
+		if declare -F _resolve_first_fault_episode >/dev/null 2>&1; then
+			_resolve_first_fault_episode "fw4"
+		fi
 		_send_alert "surflare: fw4 auto-recovered" \
 			"fw4/masquerade was missing and has been reloaded automatically." \
 			"no" "flap:fw4"
@@ -4579,6 +6905,9 @@ _recover_fw4() {
 	log "fw4 reload did not recover masquerade, attempting full restart"
 	if timeout 20 /etc/init.d/firewall restart >/dev/null 2>&1 && _check_fw4_health; then
 		log "fw4 restart recovered masquerade"
+		if declare -F _resolve_first_fault_episode >/dev/null 2>&1; then
+			_resolve_first_fault_episode "fw4"
+		fi
 		_send_alert "surflare: fw4 auto-recovered" \
 			"fw4/masquerade was missing and has been restarted automatically." \
 			"no" "flap:fw4"
@@ -4662,41 +6991,53 @@ _exempt_cn_output() {
 	nft list table inet surflare >/dev/null 2>&1 || return 0
 	[ "$PLATFORM" = "laptop" ] && return 0
 	# Dedup: skip if set already has elements (persists across crashes)
-	nft list set inet surflare cn_output 2>/dev/null | \
-		grep -q 'elements' && return 0
+	if [ "${1:-}" != "force" ]; then
+		nft list set inet surflare cn_output 2>/dev/null |
+			grep -q 'elements' && return 0
+	fi
 
 	local cn_v4_file="/etc/surflare/cn_ipv4.txt"
+	local cn_v4_extra_file="/etc/surflare/cn_ipv4_extra.txt"
 	local _batch="/tmp/surflare_cn_output_$$.nft"
 
 	# Create the interval set (idempotent)
 	nft add set inet surflare cn_output '{ type ipv4_addr; flags interval; }' \
 		2>/dev/null || true
 
-	# Batch-load all CIDRs from cn_ipv4.txt
+	# Batch-load all CIDRs from cn_ipv4.txt + cn_ipv4_extra.txt
+	local _v4_cidrs="" _extra_cidrs="" _any_file=0 _load_rc=0
 	if [ -f "$cn_v4_file" ]; then
-		local _v4_cidrs
+		_any_file=1
 		_v4_cidrs=$(_filter_prefixes "$cn_v4_file" 4)
-		if [ -n "$_v4_cidrs" ]; then
-			{
-				printf 'flush set inet surflare cn_output\n'
-				printf 'add element inet surflare cn_output { %s }\n' "$_v4_cidrs"
-			} > "$_batch"
-			nft -f "$_batch" 2>/dev/null || \
-				log "WARN: cn_output set load failed"
-			rm -f "$_batch"
-		else
-			log "WARN: ${cn_v4_file} has no valid CIDRs"
-			rm -f "$_batch"
-			return 0
-		fi
 	else
-		log "WARN: ${cn_v4_file} missing, cn_output will be empty"
+		log "WARN: ${cn_v4_file} missing, cn_output may be incomplete"
+	fi
+	if [ -f "$cn_v4_extra_file" ]; then
+		_any_file=1
+		_extra_cidrs=$(_filter_prefixes "$cn_v4_extra_file" 4)
+	fi
+	if [ "$_any_file" -eq 0 ]; then
 		return 0
 	fi
+	if [ -z "$_v4_cidrs" ] && [ -z "$_extra_cidrs" ]; then
+		log "WARN: ${cn_v4_file} has no valid CIDRs"
+		return 0
+	fi
+	{
+		printf 'flush set inet surflare cn_output\n'
+		[ -n "$_v4_cidrs" ] && printf 'add element inet surflare cn_output { %s }\n' "$_v4_cidrs"
+		[ -n "$_extra_cidrs" ] && printf 'add element inet surflare cn_output { %s }\n' "$_extra_cidrs"
+	} >"$_batch"
+	if ! nft -f "$_batch" 2>/dev/null; then
+		log "WARN: cn_output set load failed"
+		_load_rc=1
+	fi
+	rm -f "$_batch"
+	[ "$_load_rc" -eq 0 ] || return 1
 
 	# Insert accept rule at chain head (before catchall).  Dedup: skip if
 	# a rule referencing @cn_output already exists.
-	nft list chain inet surflare output 2>/dev/null | \
+	nft list chain inet surflare output 2>/dev/null |
 		grep -q 'daddr @cn_output ' && return 0
 	nft insert rule inet surflare output \
 		ip daddr @cn_output accept \
@@ -5684,7 +8025,7 @@ _record_connect() {
 _report_stats() {
 	local _now _uptime_s _uptime_h _s503_count
 	_now=$(date +%s)
-	_uptime_s=$((_now - _stats_start_ts))
+	_uptime_s=$((_now - ${_stats_start_ts:-$_now}))
 	_uptime_h=$((_uptime_s / 3600))
 	_s503_count=0
 	if [ -f "$STORM_503_STATE" ]; then
@@ -5778,7 +8119,7 @@ _detect_blocked_domains() {
 		[ -z "$_domain" ] && _domain="unknown"
 
 		# Step 2: Skip if in cn_domain_ips (CN bypass, allowed direct)
-		# nft get element (NOT grep -- cn_domain_ips is interval set)
+		# nft get element (exact kernel set membership check on cn_domain_ips)
 		nft get element inet sw_lan_tproxy cn_domain_ips \
 			"{ $_ip }" >/dev/null 2>&1 && continue
 
@@ -5793,6 +8134,382 @@ _detect_blocked_domains() {
 	done
 }
 
+_norm_uint() {
+	local _val="${2:-}" _def="${3:-0}"
+	_val="${_val#"${_val%%[![:space:]]*}"}"
+	_val="${_val%"${_val##*[![:space:]]}"}"
+	case "$_val" in
+	'' | *[!0-9]*) _val="$_def" ;;
+	*) _val=$((10#$_val)) ;;
+	esac
+	printf -v "$1" '%s' "$_val"
+}
+
+_ff_write_atomic() {
+	local _dst="$1" _content="$2" _tmp
+	_tmp="${_dst}.tmp.$$"
+	if printf '%s\n' "$_content" >"$_tmp" 2>/dev/null && mv -f "$_tmp" "$_dst" 2>/dev/null; then
+		chmod 600 "$_dst" 2>/dev/null || true
+		return 0
+	fi
+	rm -f "$_tmp" 2>/dev/null || true
+	return 1
+}
+
+_ff_state_update() {
+	local _state_file="$1" _seq="$2" _vpn_a="$3" _zu_a="$4" _zm_a="$5" _fw4_a="$6"
+	local _body
+	_body=$(printf 'seq=%s\nvpn_active=%s\nzoro_uplink_active=%s\nzoro_mode_active=%s\nfw4_active=%s' \
+		"$_seq" "$_vpn_a" "$_zu_a" "$_zm_a" "$_fw4_a")
+	_ff_write_atomic "$_state_file" "$_body"
+}
+
+# _capture_first_fault: synchronous pre-recovery snapshot stored separately from
+# the latest-state view (diag_state.json). Preserves first_fault.json across
+# cascades, healthy exports, clock rollbacks, and restarts within FIRST_FAULT_RETENTION_S.
+# Args: trigger, plane (vpn|zoro_uplink|zoro_mode|fw4), detail (optional)
+_capture_first_fault() {
+	[ -n "${_INJECT_FAULT:-}" ] && return 0
+	local _trigger="${1:-UNKNOWN}" _plane="${2:-vpn}" _detail="${3:-}"
+	local _ff_dir="${FIRST_FAULT_DIR:-/var/log/surflare/first-fault}"
+	while [ "$_ff_dir" != "/" ] && [ "${_ff_dir%/}" != "$_ff_dir" ]; do
+		_ff_dir="${_ff_dir%/}"
+	done
+	local _ret_s="${FIRST_FAULT_RETENTION_S:-86400}"
+	local _max_rec="${FIRST_FAULT_MAX_RECORDS:-10}"
+	local _ledger_max="${FIRST_FAULT_LEDGER_MAX_LINES:-200}"
+	_norm_uint _ret_s "$_ret_s" 86400
+	[ "$_ret_s" -gt 0 ] || _ret_s=86400
+	_norm_uint _max_rec "$_max_rec" 10
+	[ "$_max_rec" -gt 0 ] || _max_rec=10
+	_norm_uint _ledger_max "$_ledger_max" 200
+	[ "$_ledger_max" -gt 0 ] || _ledger_max=200
+	case "$_plane" in vpn | zoro_uplink | zoro_mode | fw4) ;; *) _plane="vpn" ;; esac
+
+	local _inc_dir="${_ff_dir}/incidents"
+	local _ff_file="${_ff_dir}/first_fault.json"
+	local _cur_file="${_ff_dir}/current_episode.json"
+	local _state_file="${_ff_dir}/episode.state"
+	local _ledger_file="${_ff_dir}/incidents.jsonl"
+	local _p
+	for _p in "$_ff_dir" "$_inc_dir" "$_ff_file" "$_cur_file" "$_state_file" "$_ledger_file"; do
+		if [ -L "$_p" ]; then
+			log "WARN: first-fault path is a symlink ($_p); refusing capture"
+			return 1
+		fi
+	done
+
+	local _now _ts
+	_now=$(date +%s)
+	_norm_uint _now "$_now" 0
+	_ts=$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || printf '%s' "$_now")
+
+	local _pid _fd_count=0 _fd_limit=0 _fd_pct=0 _proxy_alive=false
+	_pid=$(_pids_by_comm surflare-proxy | tail -1)
+	case "$_pid" in '' | *[!0-9]*) _pid="" ;; esac
+	if [ -n "$_pid" ]; then
+		# shellcheck disable=SC2012  # matches diag_state fd counter
+		_fd_count=$(ls "/proc/$_pid/fd" 2>/dev/null | wc -l)
+		_fd_limit=$(awk '/Max open files/{print $4}' "/proc/$_pid/limits" 2>/dev/null)
+		_fd_limit=${_fd_limit:-65535}
+		_norm_uint _fd_count "$_fd_count" 0
+		_norm_uint _fd_limit "$_fd_limit" 65535
+		[ "$_fd_limit" -gt 0 ] && _fd_pct=$((_fd_count * 100 / _fd_limit))
+		_proxy_alive=true
+	fi
+
+	local _s503_count=0 _err_count=0 _ct_count=0 _ct_max=1 _ct_pct=0
+	if [ -f "${STORM_503_STATE:-/run/surflare_503_state}" ]; then
+		read -r _s503_count _ _ <"${STORM_503_STATE:-/run/surflare_503_state}" 2>/dev/null || _s503_count=0
+	fi
+	if [ -f "${PROXY_ERR_STATE:-/run/surflare_proxy_err_count}" ]; then
+		read -r _err_count _ <"${PROXY_ERR_STATE:-/run/surflare_proxy_err_count}" 2>/dev/null || _err_count=0
+	fi
+	_ct_count=$(cat /proc/sys/net/netfilter/nf_conntrack_count 2>/dev/null || echo 0)
+	_ct_max=$(cat /proc/sys/net/netfilter/nf_conntrack_max 2>/dev/null || echo 1)
+	_norm_uint _s503_count "$_s503_count" 0
+	_norm_uint _err_count "$_err_count" 0
+	_norm_uint _ct_count "$_ct_count" 0
+	_norm_uint _ct_max "$_ct_max" 1
+	[ "$_ct_max" -gt 0 ] || _ct_max=1
+	_ct_pct=$((_ct_count * 100 / _ct_max))
+
+	local _nft_sf=false _nft_sw=false _nft_ks=false _nft_cd=false _nft_fw4=false _nft_moat=false _zoro_rule=false
+	if [ "${PLATFORM:-}" = "router" ]; then
+		nft list table inet surflare >/dev/null 2>&1 && _nft_sf=true
+		nft list table inet sw_lan_tproxy >/dev/null 2>&1 && _nft_sw=true
+		nft list table inet killswitch >/dev/null 2>&1 && _nft_ks=true
+		nft list table inet cn_dns_direct >/dev/null 2>&1 && _nft_cd=true
+		nft list chain inet fw4 srcnat_wan 2>/dev/null | grep -q masquerade && _nft_fw4=true
+		nft list table inet surflare_moat >/dev/null 2>&1 && _nft_moat=true
+		nft list chain inet sw_lan_tproxy prerouting 2>/dev/null | grep -qF 'comment "zoro-exit"' && _zoro_rule=true
+	fi
+
+	local _rules _r1=0 _r2=0 _t100=0 _t101=0
+	_rules=$(ip rule show 2>/dev/null || true)
+	if [ -n "$_rules" ]; then
+		_r1=$(printf '%s\n' "$_rules" | grep -c 'fwmark 0x1' || true)
+		_r2=$(printf '%s\n' "$_rules" | grep -c 'fwmark 0x2' || true)
+	fi
+	_t100=$(ip route show table 100 2>/dev/null | wc -l || echo 0)
+	_t101=$(ip route show table "${ZORO_ROUTE_TABLE:-101}" 2>/dev/null | wc -l || echo 0)
+	_norm_uint _r1 "$_r1" 0
+	_norm_uint _r2 "$_r2" 0
+	_norm_uint _t100 "$_t100" 0
+	_norm_uint _t101 "$_t101" 0
+
+	local _zoro_req="absent"
+	if [ -s "${ZORO_STATE_FILE:-/etc/zoro-exit.requested}" ]; then
+		_zoro_req=$(tr -d ' \r\n' <"${ZORO_STATE_FILE:-/etc/zoro-exit.requested}" 2>/dev/null || echo "absent")
+		[ -n "$_zoro_req" ] || _zoro_req="empty"
+	fi
+
+	local _j_trig _j_plane _j_detail _j_ts _j_sm _j_mode _j_plat _j_node _j_snode _j_exit _j_tr _j_zreq _j_dconc
+	_j_trig=$(_json_escape_str "$_trigger" 1)
+	_j_plane=$(_json_escape_str "$_plane" 1)
+	_j_detail=$(_json_escape_str "$_detail" 1)
+	_j_ts=$(_json_escape_str "$_ts" 1)
+	_j_sm=$(_json_escape_str "${SESSION_MODE:-surflare}" 1)
+	_j_mode=$(_json_escape_str "${MODE:-}" 1)
+	_j_plat=$(_json_escape_str "${PLATFORM:-}" 1)
+	_j_node=$(_json_escape_str "${_active_node:-${_sess_node:-?}}" 1)
+	_j_snode=$(_json_escape_str "${_sess_node:-?}" 1)
+	_j_exit=$(_json_escape_str "${_sess_exit:-?}" 1)
+	_j_tr=$(_json_escape_str "${_sess_transit:-?}" 1)
+	_j_zreq=$(_json_escape_str "$_zoro_req" 1)
+	_j_dconc=$(_json_escape_str "${_diag_conclusion:-}" 1)
+
+	local _sconn="${_sess_connect_s:-0}" _fc="${fail_count:-0}" _rcnt="${reconnect_count:-0}" _tcnt="${transient_count:-0}"
+	local _dout="${_diag_out:-0}" _din="${_diag_in:-0}" _dsout="${_diag_syn_out:-0}" _dsack="${_diag_syn_ack:-0}"
+	local _dsackp="${_diag_sack_pct:-0}" _drst="${_diag_rst_in:-0}"
+	_norm_uint _sconn "$_sconn" 0
+	_norm_uint _fc "$_fc" 0
+	_norm_uint _rcnt "$_rcnt" 0
+	_norm_uint _tcnt "$_tcnt" 0
+	_norm_uint _dout "$_dout" 0
+	_norm_uint _din "$_din" 0
+	_norm_uint _dsout "$_dsout" 0
+	_norm_uint _dsack "$_dsack" 0
+	_norm_uint _dsackp "$_dsackp" 0
+	_norm_uint _drst "$_drst" 0
+
+	local _safe_trig
+	_safe_trig=$(printf '%s' "$_trigger" | tr -cs 'A-Za-z0-9._-' '_' | sed 's/^_//; s/_$//')
+	[ -n "$_safe_trig" ] || _safe_trig="FAULT"
+
+	(
+		umask 0077
+		if [ ! -d "$_ff_dir" ]; then
+			mkdir -p "$_ff_dir" 2>/dev/null && chmod 0700 "$_ff_dir" 2>/dev/null || {
+				log "WARN: cannot create first-fault directory $_ff_dir"
+				exit 1
+			}
+		fi
+		if [ ! -d "$_inc_dir" ]; then
+			mkdir -m 0700 "$_inc_dir" 2>/dev/null || {
+				log "WARN: cannot create first-fault incidents directory $_inc_dir"
+				exit 1
+			}
+		fi
+		if ! command -v flock >/dev/null 2>&1 || ! { exec 6<"$_ff_dir"; } 2>/dev/null || ! _flock_wait_fd 6; then
+			log "WARN: first-fault lock unavailable ($_ff_dir); capture failed"
+			exit 1
+		fi
+
+		local _seq=0 _va=0 _zua=0 _zma=0 _fw4a=0
+		if [ -f "$_state_file" ]; then
+			read -r _seq _va _zua _zma _fw4a <<<"$(awk -F= '
+				$1=="seq" && $2~/^[0-9]+$/ {s=$2}
+				$1=="vpn_active" && ($2=="0"||$2=="1") {va=$2}
+				$1=="zoro_uplink_active" && ($2=="0"||$2=="1") {zua=$2}
+				$1=="zoro_mode_active" && ($2=="0"||$2=="1") {zma=$2}
+				$1=="fw4_active" && ($2=="0"||$2=="1") {fw4a=$2}
+				END { printf "%d %d %d %d %d\n", s+0, va+0, zua+0, zma+0, fw4a+0 }
+			' "$_state_file" 2>/dev/null)" || true
+		fi
+		case "$_plane" in
+		vpn)
+			[ "$_va" -eq 1 ] && exit 0
+			_va=1
+			;;
+		zoro_uplink)
+			[ "$_zua" -eq 1 ] && exit 0
+			_zua=1
+			;;
+		zoro_mode)
+			[ "$_zma" -eq 1 ] && exit 0
+			_zma=1
+			;;
+		fw4)
+			[ "$_fw4a" -eq 1 ] && exit 0
+			_fw4a=1
+			;;
+		esac
+
+		_seq=$((_seq + 1))
+		local _ep_id _j_epid
+		_ep_id="ep-${_now}-${_seq}-${_safe_trig}"
+		_j_epid=$(_json_escape_str "$_ep_id" 1)
+
+		local _write_pinned=1 _pin_epoch _pin_age
+		if [ -s "$_ff_file" ]; then
+			_pin_epoch=$(grep -oE '"captured_epoch":[0-9]+' "$_ff_file" 2>/dev/null | head -1 | cut -d: -f2)
+			case "$_pin_epoch" in
+			[0-9]*)
+				_pin_epoch=$((10#$_pin_epoch))
+				_pin_age=$((_now - _pin_epoch))
+				[ "$_pin_age" -lt 0 ] && _pin_age=0
+				if [ "$_pin_age" -lt "$_ret_s" ]; then
+					_write_pinned=0
+				fi
+				;;
+			esac
+		fi
+
+		local _f _ep _ep_age _inc_count=0 _archive_capped=false
+		for _f in "$_inc_dir"/incident-*.json; do
+			[ -e "$_f" ] || continue
+			[ -L "$_f" ] && continue
+			_ep=$(grep -oE '"captured_epoch":[0-9]+' "$_f" 2>/dev/null | head -1 | cut -d: -f2)
+			case "$_ep" in
+			'' | *[!0-9]*)
+				log "WARN: removing corrupt first-fault incident without captured_epoch: $_f"
+				rm -f "$_f" 2>/dev/null || true
+				continue
+				;;
+			[0-9]*)
+				_ep=$((10#$_ep))
+				_ep_age=$((_now - _ep))
+				if [ "$_ep_age" -ge "$_ret_s" ]; then
+					rm -f "$_f" 2>/dev/null || true
+					continue
+				fi
+				;;
+			esac
+		done
+		for _f in "$_inc_dir"/incident-*.json; do
+			[ -f "$_f" ] && [ ! -L "$_f" ] && _inc_count=$((_inc_count + 1))
+		done
+
+		local _json
+		_json=$(printf '{"version":1,"episode_id":"%s","seq":%d,"plane":"%s","trigger":"%s","detail":"%s","captured_ts":"%s","captured_epoch":%d,"retention_s":%d,"watchdog_pid":%d,"session_mode":"%s","mode":"%s","platform":"%s","proxy":{"alive":%s,"pid":%d},"fd":{"count":%d,"limit":%d,"pct":%d},"conntrack":{"count":%d,"max":%d,"pct":%d},"nftables":{"surflare":%s,"sw_lan_tproxy":%s,"killswitch":%s,"cn_dns_direct":%s,"fw4_masquerade":%s,"surflare_moat":%s,"zoro_rule_present":%s},"routing":{"fwmark_0x1_rules":%d,"fwmark_0x2_rules":%d,"table_100_routes":%d,"table_101_routes":%d},"vpn":{"node":"%s","sess_node":"%s","exit":"%s","transit":"%s","sess_connect_s":%d,"fail_count":%d,"reconnect_count":%d,"transient_count":%d},"zoro":{"requested":"%s"},"diag":{"conclusion":"%s","out":%d,"in":%d,"syn_out":%d,"syn_ack":%d,"sack_pct":%d,"rst_in":%d,"503s":%d,"proxy_errors":%d}}' \
+			"$_j_epid" "$_seq" "$_j_plane" "$_j_trig" "$_j_detail" "$_j_ts" "$_now" "$_ret_s" "$$" \
+			"$_j_sm" "$_j_mode" "$_j_plat" "$_proxy_alive" "${_pid:-0}" \
+			"$_fd_count" "$_fd_limit" "$_fd_pct" "$_ct_count" "$_ct_max" "$_ct_pct" \
+			"$_nft_sf" "$_nft_sw" "$_nft_ks" "$_nft_cd" "$_nft_fw4" "$_nft_moat" "$_zoro_rule" \
+			"$_r1" "$_r2" "$_t100" "$_t101" \
+			"$_j_node" "$_j_snode" "$_j_exit" "$_j_tr" "$_sconn" "$_fc" "$_rcnt" "$_tcnt" \
+			"$_j_zreq" "$_j_dconc" "$_dout" "$_din" "$_dsout" "$_dsack" "$_dsackp" "$_drst" "$_s503_count" "$_err_count")
+
+		local _inc_file
+		_inc_file=$(printf '%s/incident-%s-%04d-%s.json' "$_inc_dir" "$_now" "$_seq" "$_safe_trig")
+		if [ "$_inc_count" -ge "$_max_rec" ]; then
+			_archive_capped=true
+			log "WARN: first-fault incident archive at retention cap (${_inc_count}/${_max_rec} active records within ${_ret_s}s); preserving existing records"
+		else
+			if ! _ff_write_atomic "$_inc_file" "$_json"; then
+				log "WARN: first-fault incident write failed ($_inc_file)"
+				exit 1
+			fi
+		fi
+
+		if ! _ff_write_atomic "$_cur_file" "$_json"; then
+			log "WARN: first-fault current episode write failed ($_cur_file)"
+			exit 1
+		fi
+
+		if [ "$_write_pinned" -eq 1 ]; then
+			if ! _ff_write_atomic "$_ff_file" "$_json"; then
+				log "WARN: first-fault pinned write failed ($_ff_file)"
+				exit 1
+			fi
+		fi
+
+		local _ledger_line _ledger_tmp
+		_ledger_line=$(printf '{"event":"fault","episode_id":"%s","seq":%d,"plane":"%s","trigger":"%s","captured_epoch":%d,"pinned_preserved":%s,"archive_capped":%s}' \
+			"$_j_epid" "$_seq" "$_j_plane" "$_j_trig" "$_now" \
+			"$([ "$_write_pinned" -eq 0 ] && echo true || echo false)" "$_archive_capped")
+		_ledger_tmp="${_ledger_file}.tmp.$$"
+		{
+			[ -f "$_ledger_file" ] && cat "$_ledger_file" 2>/dev/null || true
+			printf '%s\n' "$_ledger_line"
+		} | tail -n "$_ledger_max" >"$_ledger_tmp" 2>/dev/null && mv -f "$_ledger_tmp" "$_ledger_file" 2>/dev/null && chmod 600 "$_ledger_file" 2>/dev/null || rm -f "$_ledger_tmp" 2>/dev/null || true
+
+		if ! _ff_state_update "$_state_file" "$_seq" "$_va" "$_zua" "$_zma" "$_fw4a"; then
+			log "WARN: first-fault state update failed ($_state_file)"
+			exit 1
+		fi
+		log "First fault captured: ep=${_ep_id} trigger=${_trigger} plane=${_plane} pinned_kept=$([ "$_write_pinned" -eq 0 ] && echo 1 || echo 0)"
+	) 9>&- 200>&-
+}
+
+# _resolve_first_fault_episode: mark an active plane resolved without touching
+# first_fault.json or incident archives within FIRST_FAULT_RETENTION_S.
+_resolve_first_fault_episode() {
+	[ -n "${_INJECT_FAULT:-}" ] && return 0
+	local _plane="${1:-vpn}"
+	local _ff_dir="${FIRST_FAULT_DIR:-/var/log/surflare/first-fault}"
+	while [ "$_ff_dir" != "/" ] && [ "${_ff_dir%/}" != "$_ff_dir" ]; do
+		_ff_dir="${_ff_dir%/}"
+	done
+	local _state_file="${_ff_dir}/episode.state"
+	[ -f "$_state_file" ] || return 0
+	[ -L "$_ff_dir" ] || [ -L "$_state_file" ] && return 0
+	grep -q "^${_plane}_active=1$" "$_state_file" 2>/dev/null || return 0
+	local _ledger_file="${_ff_dir}/incidents.jsonl"
+	local _ledger_max="${FIRST_FAULT_LEDGER_MAX_LINES:-200}"
+	local _now
+	_now=$(date +%s)
+	_norm_uint _now "$_now" 0
+	_norm_uint _ledger_max "$_ledger_max" 200
+	[ "$_ledger_max" -gt 0 ] || _ledger_max=200
+	(
+		umask 0077
+		command -v flock >/dev/null 2>&1 || exit 0
+		{ exec 6<"$_ff_dir"; } 2>/dev/null || exit 0
+		_flock_wait_fd 6 || exit 0
+		local _seq=0 _va=0 _zua=0 _zma=0 _fw4a=0
+		read -r _seq _va _zua _zma _fw4a <<<"$(awk -F= '
+			$1=="seq" && $2~/^[0-9]+$/ {s=$2}
+			$1=="vpn_active" && ($2=="0"||$2=="1") {va=$2}
+			$1=="zoro_uplink_active" && ($2=="0"||$2=="1") {zua=$2}
+			$1=="zoro_mode_active" && ($2=="0"||$2=="1") {zma=$2}
+			$1=="fw4_active" && ($2=="0"||$2=="1") {fw4a=$2}
+			END { printf "%d %d %d %d %d\n", s+0, va+0, zua+0, zma+0, fw4a+0 }
+		' "$_state_file" 2>/dev/null)" || exit 0
+		case "$_plane" in
+		vpn)
+			[ "$_va" -eq 1 ] || exit 0
+			_va=0
+			;;
+		zoro_uplink)
+			[ "$_zua" -eq 1 ] || exit 0
+			_zua=0
+			;;
+		zoro_mode)
+			[ "$_zma" -eq 1 ] || exit 0
+			_zma=0
+			;;
+		fw4)
+			[ "$_fw4a" -eq 1 ] || exit 0
+			_fw4a=0
+			;;
+		*) exit 0 ;;
+		esac
+		_ff_state_update "$_state_file" "$_seq" "$_va" "$_zua" "$_zma" "$_fw4a" || exit 1
+		if [ ! -L "$_ledger_file" ]; then
+			local _rline _ltmp
+			_rline=$(printf '{"event":"resolved","plane":"%s","resolved_epoch":%d}' "$_plane" "$_now")
+			_ltmp="${_ledger_file}.tmp.$$"
+			{
+				[ -f "$_ledger_file" ] && cat "$_ledger_file" 2>/dev/null || true
+				printf '%s\n' "$_rline"
+			} | tail -n "$_ledger_max" >"$_ltmp" 2>/dev/null && mv -f "$_ltmp" "$_ledger_file" 2>/dev/null && chmod 600 "$_ledger_file" 2>/dev/null || rm -f "$_ltmp" 2>/dev/null || true
+		fi
+		log "First-fault episode resolved: plane=${_plane}"
+	) 9>&- 200>&-
+}
+
 # _export_diag_state: write structured JSON diagnostic snapshot.
 # Called on health failures, every STATS_REPORT_INTERVAL, and on SIGUSR1 (deferred).
 # $1 = health result string (OK, CN, LOCAL_FAIL, TCP_BLOCK, PROXY_BROKEN)
@@ -5804,10 +8521,10 @@ _export_diag_state() {
 	local _proxy_alive=false
 	local _nft_sw _nft_ks _nft_moat
 	local _san_node _san_exit _san_transit _san_health
-	local _diag_file="/var/log/surflare/diag_state.json"
+	local _diag_file="${DIAG_STATE_FILE:-/var/log/surflare/diag_state.json}"
 
 	_now=$(date +%s)
-	_uptime_s=$((_now - _stats_start_ts))
+	_uptime_s=$((_now - ${_stats_start_ts:-$_now}))
 
 	# Independent fd reading (not dependent on observability probes' local vars)
 	# tail -1 matches existing pattern (line 357) in case of multiple PIDs
@@ -5865,9 +8582,10 @@ _export_diag_state() {
 	# shellcheck disable=SC1003
 	_san_health=$(echo "$_health" | tr -d '"\')
 
-	# Write JSON
+	# Write JSON atomically so latest-state consumers never read partial JSON
 	mkdir -p "$(dirname "$_diag_file")" 2>/dev/null
-	printf '{"ts":"%s","uptime_s":%d,"proxy":{"alive":%s,"pid":%d},"fd":{"count":%d,"limit":%d,"pct":%d},"conntrack":{"count":%d,"max":%d,"pct":%d},"nftables":{"sw_lan_tproxy":%s,"killswitch":%s,"surflare_moat":%s},"vpn":{"node":"%s","exit":"%s","transit":"%s","health":"%s"},"stats":{"reconnects":%d,"rotations":%d,"503s":%d,"proxy_errors":%d,"degraded":"%s"}}\n' \
+	local _diag_tmp="${_diag_file}.tmp.$$"
+	if printf '{"ts":"%s","uptime_s":%d,"proxy":{"alive":%s,"pid":%d},"fd":{"count":%d,"limit":%d,"pct":%d},"conntrack":{"count":%d,"max":%d,"pct":%d},"nftables":{"sw_lan_tproxy":%s,"killswitch":%s,"surflare_moat":%s},"vpn":{"node":"%s","exit":"%s","transit":"%s","health":"%s"},"stats":{"reconnects":%d,"rotations":%d,"503s":%d,"proxy_errors":%d,"degraded":"%s"}}\n' \
 		"$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
 		"$_uptime_s" \
 		"$_proxy_alive" "${_pid:-0}" \
@@ -5879,9 +8597,13 @@ _export_diag_state() {
 		"${_stats_reconnects:-0}" "${_stats_rotations:-0}" \
 		"$_s503_count" "${_err_count:-0}" \
 		"${_stats_degraded:-none}" \
-		> "$_diag_file" 2>/dev/null || \
-		{ log "WARN: diag state export failed"; return 1; }
-	log "diag_state.json updated ($(wc -c < "$_diag_file" 2>/dev/null || echo 0) bytes)"
+		>"$_diag_tmp" 2>/dev/null && mv -f "$_diag_tmp" "$_diag_file" 2>/dev/null; then
+		log "diag_state.json updated ($(wc -c < "$_diag_file" 2>/dev/null || echo 0) bytes)"
+	else
+		rm -f "$_diag_tmp" 2>/dev/null || true
+		log "WARN: diag state export failed"
+		return 1
+	fi
 }
 
 # _run_advisory_diagnosis: rule engine mapping signals to diagnosis.
@@ -5937,23 +8659,24 @@ _run_advisory_diagnosis() {
 	_now=$(date +%s)
 
 	# Read diag_state.json fields (Plan 02-02 must be merged)
-	if [ -f /var/log/surflare/diag_state.json ]; then
+	local _diag_state_in="${DIAG_STATE_FILE:-/var/log/surflare/diag_state.json}"
+	if [ -f "$_diag_state_in" ]; then
 		# Extract fields using grep + sed (no python3 on N100)
 		# Each field read is independent; missing field -> default
 		# Extract pct from specific parent keys (not position-based)
 		# Whitespace-tolerant: diag_state.json may have spaces around
 		# colons if pretty-printed or if printf format changes.
-		_fd_pct=$(grep -o '"fd"[[:space:]]*:[[:space:]]*{[^}]*}' /var/log/surflare/diag_state.json | \
+		_fd_pct=$(grep -o '"fd"[[:space:]]*:[[:space:]]*{[^}]*}' "$_diag_state_in" | \
 			grep -o '"pct"[[:space:]]*:[[:space:]]*[0-9]*' | sed 's/[^0-9]//g')
-		_ct_pct=$(grep -o '"conntrack"[[:space:]]*:[[:space:]]*{[^}]*}' /var/log/surflare/diag_state.json | \
+		_ct_pct=$(grep -o '"conntrack"[[:space:]]*:[[:space:]]*{[^}]*}' "$_diag_state_in" | \
 			grep -o '"pct"[[:space:]]*:[[:space:]]*[0-9]*' | sed 's/[^0-9]//g')
-		_uptime_s=$(grep -o '"uptime_s":[0-9]*' /var/log/surflare/diag_state.json | \
+		_uptime_s=$(grep -o '"uptime_s":[0-9]*' "$_diag_state_in" | \
 			sed 's/"uptime_s"://')
-		_node=$(grep -o '"node":"[^"]*"' /var/log/surflare/diag_state.json | \
+		_node=$(grep -o '"node":"[^"]*"' "$_diag_state_in" | \
 			sed 's/"node":"//; s/"//')
-		_exit=$(grep -o '"exit":"[^"]*"' /var/log/surflare/diag_state.json | \
+		_exit=$(grep -o '"exit":"[^"]*"' "$_diag_state_in" | \
 			sed 's/"exit":"//; s/"//')
-		_transit=$(grep -o '"transit":"[^"]*"' /var/log/surflare/diag_state.json | \
+		_transit=$(grep -o '"transit":"[^"]*"' "$_diag_state_in" | \
 			sed 's/"transit":"//; s/"//')
 	fi
 	_fd_pct=${_fd_pct:-0}
@@ -7540,6 +10263,8 @@ fi
 
 # Reject unknown arguments to prevent accidental daemon start
 _TEARDOWN_REQUESTED=0
+_TEARDOWN_ALL_REQUESTED=0
+_RETIRE_SESSION_REQUESTED=0
 case "${1:-}" in
 '')
 	;;
@@ -7550,10 +10275,18 @@ case "${1:-}" in
 	# holding both.  Rejected here it becomes dead code that logs success.
 	_TEARDOWN_REQUESTED=1
 	;;
+--teardown-all)
+	_TEARDOWN_ALL_REQUESTED=1
+	;;
+--retire-session)
+	_RETIRE_SESSION_REQUESTED=1
+	;;
 *)
 	echo "Usage: $0              (daemon mode)" >&2
 	echo "       $0 pre|post     (called automatically by systemd-sleep)" >&2
 	echo "       $0 --teardown   (called by the init script and its deadman)" >&2
+	echo "       $0 --teardown-all" >&2
+	echo "       $0 --retire-session" >&2
 	exit 2
 	;;
 esac
@@ -7601,7 +10334,16 @@ cleanup() {
 	# Tear down nftables FIRST so forward-chain logging (ks-fwd-mon)
 	# stops immediately.  Process kills come after -- they are
 	# idempotent and do not need nftables protection at this point.
-	if [ -f "$RESTART_MARKER" ]; then
+	local _live_sm
+	_live_sm=$(_read_session_mode 2>/dev/null || printf 'surflare')
+	if [ "$_live_sm" = "retired" ] || [ "$_live_sm" = "unknown" ]; then
+		rm -f "$RESTART_MARKER"
+		killall surflare-proxy 2>/dev/null || true
+		killall sexpect 2>/dev/null || true
+		killall -9 surflare 2>/dev/null || true
+		killall surflare_route_updater.sh 2>/dev/null || true
+		log "Stop: SESSION_MODE=${_live_sm}, household tables preserved"
+	elif [ -f "$RESTART_MARKER" ]; then
 		rm -f "$RESTART_MARKER"
 		log "Restart: watchdog exiting, proxy preserved"
 		# Zero-kill restart: proxy stays alive with :10800 listening,
@@ -7624,6 +10366,7 @@ cleanup() {
 		killall surflare_route_updater.sh 2>/dev/null || true
 	fi
 	rm -f "$PIDFILE"
+	rm -f "${BUNDLE_PIN_FILE:-${REMOTE_ROOT:-}/run/surflare_watchdog.bundle_pin}" 2>/dev/null || true
 	rm -f "$WATCHDOG_ACK_FILE" 2>/dev/null || true
 }
 
@@ -7653,9 +10396,75 @@ _full_teardown() {
 	return 0
 }
 
+_retire_session_body() {
+	SESSION_MODE="retired"
+	killall surflare-proxy 2>/dev/null 200>&- || true
+	killall sexpect 2>/dev/null 200>&- || true
+	killall -9 surflare 2>/dev/null 200>&- || true
+	rm -f /run/surflare_watchdog.storm_cool_until 2>/dev/null || true
+	if command -v _clear_zoro_restore_stamp >/dev/null 2>&1; then
+		_clear_zoro_restore_stamp
+	fi
+	_ensure_dns_enforce || true
+	nft list tables >/dev/null 2>&1 || {
+		log "ERROR: nftables unavailable during --retire-session"
+		return 1
+	}
+	_killswitch_armed=1
+	if _killswitch_needs_install || nft list table inet surflare_boot_lock >/dev/null 2>&1; then
+		_install_killswitch || return 1
+		_killswitch_armed=1
+	fi
+	_ensure_gmail_smtp_ks
+	_ensure_surflare_control_ks
+	local _ks_rc=0
+	_load_cn_bypass_sets || _ks_rc=$?
+	[ "$_ks_rc" -ne 1 ] || return 1
+	_install_cn_dns_direct || return 1
+	_ensure_retired_substrate force || return 1
+	_restore_tproxy || return 1
+	_update_bypass_devices
+	log "Session retired: household firewall and Zoro primary substrate active"
+	return 0
+}
+
+_retire_session_once() {
+	exec 200>"${INSTANCE_LOCK:-${REMOTE_ROOT:-}/run/surflare_watchdog.instance.lock}" || {
+		log "ERROR: cannot open instance lock for --retire-session"
+		return 1
+	}
+	if ! flock -n 200; then
+		exec 200>&-
+		log "ERROR: cannot run --retire-session while another watchdog instance is active"
+		return 1
+	fi
+	local _rc=0
+	_retire_session_body || _rc=$?
+	exec 200>&-
+	return "$_rc"
+}
+
+if [ "${_TEARDOWN_ALL_REQUESTED:-0}" -eq 1 ]; then
+	_full_teardown || exit 1
+	exit 0
+fi
+
+if [ "${_RETIRE_SESSION_REQUESTED:-0}" -eq 1 ]; then
+	_retire_session_once || exit 1
+	exit 0
+fi
+
 if [ "${_TEARDOWN_REQUESTED:-0}" -eq 1 ]; then
 	# The status is the whole point of the call: the init script and deadman
 	# only learn that tables survived if this exits non-zero.
+	if [ "${SESSION_MODE:-surflare}" = "unknown" ]; then
+		log "Teardown refused: unrecognized or unreadable SESSION_MODE in ${MODE_CONF}, preserving firewall tables"
+		exit 1
+	fi
+	if _session_mode_is_retired; then
+		log "Teardown skipped: SESSION_MODE=retired, household tables preserved"
+		exit 0
+	fi
 	_full_teardown || exit 1
 	exit 0
 fi
@@ -7678,7 +10487,7 @@ trap ':' PIPE  # no-op handler for SIGPIPE (prevents bash exit on broken pipe)
 # instance that cannot acquire the lock exits immediately, so at most one
 # watchdog process is ever active. Separate fd/lockfile from the
 # connect_vpn reconnect-mutex (LOCK_FILE / fd 9) so that guard still works.
-INSTANCE_LOCK=/run/surflare_watchdog.instance.lock
+INSTANCE_LOCK="${INSTANCE_LOCK:-${REMOTE_ROOT:-}/run/surflare_watchdog.instance.lock}"
 exec 200>"$INSTANCE_LOCK"
 if ! flock -n 200; then
 	log "another watchdog instance holds the instance lock, exiting to prevent duplicate"
@@ -7796,6 +10605,11 @@ trap '
 ' USR2
 
 echo $$ >"$PIDFILE"
+if [ -n "$BUNDLE_SELF_ID" ] && [ -n "$BUNDLE_SELF_ROOT" ]; then
+	printf '%s\t%s\t%s\n' "$$" "$BUNDLE_SELF_ID" "$BUNDLE_SELF_ROOT" >"$BUNDLE_PIN_FILE"
+else
+	rm -f "$BUNDLE_PIN_FILE" 2>/dev/null || true
+fi
 taskset -pc 0 $$ >/dev/null 2>&1 || true
 
 # Self-heal: kill duplicate watchdog instances from procd respawn race.
@@ -7923,7 +10737,16 @@ _patch_surflare_self_dial_guard
 fail_count=0
 reconnect_count=0
 transient_count=0
-_DNS_RESTART_TIMES=""                 # space-separated epoch timestamps for rate limiter
+# SmartDNS recovery state preserved across main-loop iterations.
+_SMARTDNS_RECOVERY_TIMES=""
+_smartdns_misses=0
+_smartdns_episode_attempts=0
+_smartdns_budget_exhausted=0
+_SMARTDNS_LAST_SIGKILL=0
+_SMARTDNS_LAST_DNSMASQ_OK=0
+_SMARTDNS_LAST_POST_IDS=""
+_SMARTDNS_LAST_POST_RC=1
+_SMARTDNS_USED_DOMESTIC_FB=0
 auth_fail_count=0
 _cn_consecutive=0                    # consecutive CN exit detections across node rotations
 _healthy_consecutive=0               # consecutive OK checks for failback gate
@@ -7959,7 +10782,7 @@ FW4_RESTART_COOLDOWN=900      # 15 min, avoid thrashing repeated restarts
 # deferred-pin decision: a FAILED sync means "catalog unreachable, pin may
 # still be valid", a successful one means the listing is authoritative.
 _startup_catalog_sync=0
-_sync_node_candidates && _startup_catalog_sync=1
+! _session_mode_is_retired && _sync_node_candidates && _startup_catalog_sync=1
 _active_node="$NODE"
 _node_idx=0
 # Locate the configured NODE in the catalog so a fileless start (or an
@@ -8092,22 +10915,24 @@ if [ -f "$NODE_HEALTH_FILE" ] && [ -n "$_active_node" ] && command -v jq >/dev/n
 	fi
 fi
 
-# Restore wrapper if surflare auto-update overwrote it (before reading
-# EXPECTED_MD5).  Warn-only here: connect_vpn re-checks and aborts connect
-# on failure, so a broken wrapper cannot leak traffic.
-_ensure_wrapper || log "WARN: wrapper restore failed at startup"
+if ! _session_mode_is_retired; then
+	# Restore wrapper if surflare auto-update overwrote it (before reading
+	# EXPECTED_MD5).  Warn-only here: connect_vpn re-checks and aborts connect
+	# on failure, so a broken wrapper cannot leak traffic.
+	_ensure_wrapper || log "WARN: wrapper restore failed at startup"
 
-# Binary hash verification (warn-only, md5-gate in wrapper provides functional protection)
-_real_md5=$(md5sum /usr/bin/surflare-proxy.real 2>/dev/null | awk '{print $1}')
-_expected_md5=$(grep '^EXPECTED_MD5=' /usr/bin/surflare-proxy 2>/dev/null | cut -d'"' -f2)
-log "STARTUP: surflare-proxy.real md5=${_real_md5:-MISSING}"
-if [ -n "$_real_md5" ] && [ -n "$_expected_md5" ] && [ "$_real_md5" != "$_expected_md5" ]; then
-	log "WARN: binary hash mismatch (expected=$_expected_md5, got=$_real_md5)"
+	# Binary hash verification (warn-only, md5-gate in wrapper provides functional protection)
+	_real_md5=$(md5sum /usr/bin/surflare-proxy.real 2>/dev/null | awk '{print $1}')
+	_expected_md5=$(grep '^EXPECTED_MD5=' /usr/bin/surflare-proxy 2>/dev/null | cut -d'"' -f2)
+	log "STARTUP: surflare-proxy.real md5=${_real_md5:-MISSING}"
+	if [ -n "$_real_md5" ] && [ -n "$_expected_md5" ] && [ "$_real_md5" != "$_expected_md5" ]; then
+		log "WARN: binary hash mismatch (expected=$_expected_md5, got=$_real_md5)"
+	fi
+
+	# Fetch ISP public IP BEFORE killswitch/VPN setup.
+	# Used to distinguish CN exit: tunnel broken (IP == ISP) vs tunnel working (IP != ISP).
+	_get_isp_ip || log "WARN: ISP IP unavailable, CN exit will be treated as failure"
 fi
-
-# Fetch ISP public IP BEFORE killswitch/VPN setup.
-# Used to distinguish CN exit: tunnel broken (IP == ISP) vs tunnel working (IP != ISP).
-_get_isp_ip || log "WARN: ISP IP unavailable, CN exit will be treated as failure"
 
 _killswitch_armed=0
 _setup_kernel_moat
@@ -8117,20 +10942,50 @@ _ensure_smartdns_loader_fix
 # Load dns_enforce + killswitch at startup (neither depends on proxy).
 # dns_enforce FIRST: without it, killswitch forward policy-drop silently
 # blackholes LAN DNS to external servers (slow timeout vs fast reject).
-# sw_lan_tproxy is NOT loaded here: it tproxies LAN traffic to :10800,
+# sw_lan_tproxy is NOT loaded here in session mode: it tproxies LAN traffic to :10800,
 # but surflare-proxy is not running yet.  Loaded after connect_vpn.
 _ensure_dns_enforce || true
+_startup_ks_need=0
 if ! nft list table inet killswitch >/dev/null 2>&1; then
+	_startup_ks_need=1
+elif _session_mode_is_retired; then
+	_killswitch_armed=1
+	if _killswitch_needs_install || nft list table inet surflare_boot_lock >/dev/null 2>&1; then
+		_startup_ks_need=1
+	fi
+fi
+_startup_ks_rebuilt=0
+if [ "$_startup_ks_need" -eq 1 ]; then
 	if _install_killswitch; then
 		_killswitch_armed=1
+		_startup_ks_rebuilt=1
 		log "Startup: killswitch installed"
 	else
+		_killswitch_armed=0
 		log "WARN: startup killswitch install failed"
 	fi
 fi
 _ensure_gmail_smtp_ks
 _ensure_surflare_control_ks
 _install_cn_dns_direct
+if _session_mode_is_retired; then
+	_retired_startup_tproxy=0
+	_ensure_retired_substrate || log "WARN: startup retired substrate install failed"
+	if ! _lan_tproxy_needs_restore; then
+		if [ "$_startup_ks_rebuilt" -eq 1 ]; then
+			_update_bypass_devices
+		fi
+		if _tproxy_cn_direct_needs_load; then
+			_load_tproxy_cn_direct || true
+		fi
+	else
+		_restore_tproxy && _retired_startup_tproxy=1 || log "WARN: startup retired tproxy restore failed"
+		_update_bypass_devices
+	fi
+	[ "$_retired_startup_tproxy" -eq 1 ] || _zoro_mode_loss_alert
+	unset _retired_startup_tproxy
+fi
+unset _startup_ks_need _startup_ks_rebuilt
 
 log "Startup nftables: killswitch=$(_table_exists killswitch) dns_enforce=$(_table_exists dns_enforce) surflare_moat=$(_table_exists surflare_moat)"
 
@@ -8139,6 +10994,8 @@ log "Startup nftables: killswitch=$(_table_exists killswitch) dns_enforce=$(_tab
 # Max of all three files: cn_ipv4.txt, cn_ipv4_extra.txt, cn_ipv6.txt.
 _cn_direct_mtime=$(stat -c %Y /etc/surflare/cn_ipv4.txt /etc/surflare/cn_ipv4_extra.txt /etc/surflare/cn_ipv6.txt 2>/dev/null | sort -rn | head -1)
 : "${_cn_direct_mtime:=0}"
+_cn_direct_fail_mtime=""
+_cn_direct_fail_at=0
 
 # surflare upgrade automation state (probe runs every SURFLARE_UPGRADE_INTERVAL).
 _upgrade_last_probe=0
@@ -8584,10 +11441,10 @@ _maybe_upgrade_surflare() {
 	fi
 	return 0
 }
+
 while true; do
-	# Unconditional, above the health gate: the self-dial loop is what makes
-	# the verdict unhealthy, so a guard that only runs on a healthy cycle
-	# waits for its own symptom to clear.  Silent while the proxy is absent.
+	# Above the health gate: self-dial guard returns early in retired mode,
+	# and when session mode is active probes cannot pass until the loop clears.
 	_patch_surflare_self_dial_guard
 	# Diagnostic mode: pause without tearing down protections.
 	# SIGUSR2 toggles _diag_mode; while active, the loop sleeps
@@ -8598,6 +11455,7 @@ while true; do
 		storm_sleep_pid=""
 		continue
 	fi
+	_zoro_polled_this_cycle=0
 	# Change 6: probe defer guard -- skip entire cycle when node_probe holds the session
 	if _probe_active; then
 		log "node_probe active; deferring health check + reactions this cycle"
@@ -8621,8 +11479,8 @@ while true; do
 	# Wrapper integrity: surflare auto-update can overwrite the wrapper
 	# script at /usr/bin/surflare-proxy with an ELF binary, bypassing
 	# md5-gate. Restore from backup if replaced.
-	if [ -f /usr/bin/surflare-proxy ] && \
-	   [ "$(head -c2 /usr/bin/surflare-proxy 2>/dev/null)" != "#!" ]; then
+	if ! _session_mode_is_retired && [ -f /usr/bin/surflare-proxy ] &&
+		[ "$(head -c2 /usr/bin/surflare-proxy 2>/dev/null)" != "#!" ]; then
 		if [ -x /usr/local/lib/surflare-proxy-wrapper ]; then
 			cp /usr/local/lib/surflare-proxy-wrapper /usr/bin/surflare-proxy
 			log "WRAPPER_REPLACED: restored from /usr/local/lib/surflare-proxy-wrapper"
@@ -8644,15 +11502,117 @@ while true; do
 	# All nft operations stay in the watchdog process (no cross-process race).
 	_cn_cur=$(stat -c %Y /etc/surflare/cn_ipv4.txt /etc/surflare/cn_ipv4_extra.txt /etc/surflare/cn_ipv6.txt 2>/dev/null | sort -rn | head -1)
 	: "${_cn_cur:=0}"
-	if [ "$_cn_cur" -gt "$_cn_direct_mtime" ] \
-	   && nft list set inet sw_lan_tproxy cn_direct >/dev/null 2>&1; then
-		_load_tproxy_cn_direct && _cn_direct_mtime=$_cn_cur
+	_now_cn_retry=$(date +%s)
+	if [ "$_cn_cur" -gt "$_cn_direct_mtime" ] &&
+		nft list set inet sw_lan_tproxy cn_direct >/dev/null 2>&1; then
+		if _session_mode_is_retired; then
+			if _cn_direct_retry_due "$_cn_cur" "$_now_cn_retry"; then
+				_ks_rc=0
+				if _load_tproxy_cn_direct && {
+					_load_cn_bypass_sets || _ks_rc=$?
+					[ "$_ks_rc" -ne 1 ]
+				} && _exempt_cn_output force; then
+					_cn_direct_fail_mtime=""
+					_cn_direct_fail_at=0
+					_cn_direct_mtime=$_cn_cur
+				else
+					_cn_direct_fail_mtime=$_cn_cur
+					_cn_direct_fail_at=$_now_cn_retry
+				fi
+			fi
+		else
+			_load_tproxy_cn_direct && _cn_direct_mtime=$_cn_cur
+		fi
 	fi
-	unset _cn_cur
+	if _session_mode_is_retired; then
+		health="retired"
+		fail_count=0
+		reconnect_count=0
+		transient_count=0
+		_remove_dns_fallback
+		_retired_ks_rebuilt=0
+		if _killswitch_needs_install || nft list table inet surflare_boot_lock >/dev/null 2>&1; then
+			if _install_killswitch; then
+				_killswitch_armed=1
+				_retired_ks_rebuilt=1
+			else
+				log "WARN: killswitch install failed -- IP leak protection inactive"
+			fi
+		fi
+		_ensure_gmail_smtp_ks
+		_ensure_surflare_control_ks
+		nft list table inet cn_dns_direct >/dev/null 2>&1 || _install_cn_dns_direct
+		_ensure_retired_substrate
+		if ! _lan_tproxy_needs_restore; then
+			if [ "$_retired_ks_rebuilt" -eq 1 ]; then
+				_update_bypass_devices
+			fi
+			if _tproxy_cn_direct_needs_load; then
+				if _cn_direct_retry_due "$_cn_cur" "$_now_cn_retry"; then
+					if _load_tproxy_cn_direct; then
+						_cn_direct_fail_mtime=""
+						_cn_direct_fail_at=0
+					else
+						_cn_direct_fail_mtime=$_cn_cur
+						_cn_direct_fail_at=$_now_cn_retry
+					fi
+				fi
+			fi
+		else
+			_restore_tproxy
+			_update_bypass_devices
+		fi
+		unset _cn_cur _now_cn_retry
+		now=$(date +%s)
+		if [ "${HEARTBEAT_INTERVAL:-0}" -gt 0 ] && [ $((now - last_heartbeat)) -ge "$HEARTBEAT_INTERVAL" ]; then
+			log "Sessionless egress active (SESSION_MODE=retired)"
+			last_heartbeat=$now
+		fi
+		_zoro_uplink_alert
+		_zoro_mode_loss_alert
+		_now_stats=${now:-$(date +%s)}
+		if [ $((_now_stats - ${_stats_last_report:-0})) -ge "$STATS_REPORT_INTERVAL" ]; then
+			_report_stats
+			_export_diag_state "${health:-retired}"
+		fi
+		if [ "${_export_diag_pending:-0}" -eq 1 ]; then
+			_export_diag_state "${health:-retired}"
+			_export_diag_pending=0
+		fi
+		_now_fw4=$(date +%s)
+		if [ $((_now_fw4 - ${_fw4_last_check:-0})) -ge "$FW4_CHECK_INTERVAL" ]; then
+			_fw4_last_check=$_now_fw4
+			if _check_fw4_health; then
+				if declare -F _resolve_first_fault_episode >/dev/null 2>&1; then
+					_resolve_first_fault_episode "fw4"
+				fi
+			else
+				_recover_fw4
+			fi
+		fi
+		_run_observability_probes
+		_reconcile_bypass_ipv4 >/dev/null ||
+			log 'WARN: IPv4 device bypass refresh deferred'
+		_reconcile_bypass_ipv6
+		sleep "$CHECK_INTERVAL" 9>&- 200>&- &
+		storm_sleep_pid=$!
+		wait "$storm_sleep_pid" || true
+		storm_sleep_pid=""
+		if ((run_health_check_now)); then
+			run_health_check_now=0
+		fi
+		continue
+	fi
+	unset _cn_cur _now_cn_retry
+
 	if recent_wifi_crash 120; then
+		if declare -F _capture_first_fault >/dev/null 2>&1; then
+			_capture_first_fault "WIFI_CRASH" "vpn" "iwlwifi_crash_detected"
+		fi
 		record_crash
 		if crash_rate_exceeded; then
 			log "Crash cascade: ${CRASH_MAX_PER_WINDOW} crashes in ${CRASH_WINDOW}s, cooldown ${CRASH_EXTENDED_COOLDOWN}s"
+			_poll_zoro_monitors_once "WIFI_CRASH"
 			sleep "$CRASH_EXTENDED_COOLDOWN" 9>&- 200>&- &
 			storm_sleep_pid=$!; wait "$storm_sleep_pid"; storm_sleep_pid=""
 			_crash_timestamps=""
@@ -8663,6 +11623,7 @@ while true; do
 		storm_sleep_pid=$!; wait "$storm_sleep_pid"; storm_sleep_pid=""
 		if recent_wifi_crash 10; then
 			log "Firmware still crashing after cooldown, deferring reconnect"
+			_poll_zoro_monitors_once "WIFI_CRASH"
 			sleep "$CHECK_INTERVAL" 9>&- 200>&- & storm_sleep_pid=$!; wait "$storm_sleep_pid"; storm_sleep_pid=""
 			continue
 		fi
@@ -8678,6 +11639,9 @@ while true; do
 			log "Post-crash reconnect health: ${new_health:-failed}"
 			if [ "$new_health" = "OK" ] || \
 			   { ! _health_is_failure "$new_health" && [ -n "$new_health" ]; }; then
+				if declare -F _resolve_first_fault_episode >/dev/null 2>&1; then
+					_resolve_first_fault_episode "vpn"
+				fi
 				fail_count=0
 				reconnect_count=0
 				transient_count=0
@@ -8708,9 +11672,11 @@ while true; do
 			reconnect_count=$((reconnect_count + 1))
 			log "Post-crash reconnect failed (reconnect_count=${reconnect_count})"
 			if [ "$reconnect_count" -ge "$STORM_MAX" ]; then
+				_poll_zoro_monitors_once "WIFI_CRASH"
 				_enter_storm_cooldown "post-crash"
 			fi
 		fi
+		_poll_zoro_monitors_once "WIFI_CRASH"
 		sleep "$CHECK_INTERVAL" 9>&- 200>&- & storm_sleep_pid=$!; wait "$storm_sleep_pid"; storm_sleep_pid=""
 		continue
 	fi
@@ -8733,6 +11699,9 @@ while true; do
 	# The variable is re-initialized to 0 at the top of each loop iteration.
 	if [ -f "$AUTH_EXPIRED_FILE" ]; then
 		_auth_expired_this_cycle=1
+		if declare -F _capture_first_fault >/dev/null 2>&1; then
+			_capture_first_fault "AUTH_EXPIRED" "vpn" "auth_expired_signal"
+		fi
 		log "Auth expired signal detected, forcing reconnect with auth refresh"
 		connect_vpn
 		sleep 1
@@ -8764,6 +11733,9 @@ while true; do
 		if _pin_in_progress; then
 			log "Local VPN state lost during dedicated pin, holding exit ${_active_node}"
 		else
+			if declare -F _capture_first_fault >/dev/null 2>&1; then
+				_capture_first_fault "LOCAL_FAIL" "vpn" "local_vpn_state_lost"
+			fi
 			log "Local VPN state lost (process/nftables/routing), triggering immediate reconnect"
 			if nft list table inet surflare >/dev/null 2>&1 &&
 				_remove_surflare_table; then
@@ -8785,6 +11757,9 @@ while true; do
 	elif [ "$health" = "TCP_BLOCK" ]; then
 		if _control_probe; then
 			_diagnose_tunnel_failure
+			if declare -F _capture_first_fault >/dev/null 2>&1; then
+				_capture_first_fault "TCP_BLOCK" "vpn" "diag=${_diag_conclusion:-no_diag}"
+			fi
 			_record_disconnect
 			_detect_blocked_domains
 			_export_diag_state "$health"
@@ -8802,6 +11777,9 @@ while true; do
 		fi
 
 	elif [ "$health" = "PROXY_BROKEN" ]; then
+		if declare -F _capture_first_fault >/dev/null 2>&1; then
+			_capture_first_fault "PROXY_BROKEN" "vpn" "proxy_10800_not_forwarding"
+		fi
 		# Tunnel is healthy (direct probes succeed) but surflare-proxy:10800
 		# is not forwarding traffic.  LAN devices would have no connectivity.
 		# Before tearing down: a reconnect cannot fix a congested ISP line,
@@ -8934,6 +11912,9 @@ while true; do
 		# Exit country enforcement BEFORE failback gate -- a blocked exit
 		# is NOT a healthy check and must not accumulate toward the gate.
 		if [ "$_exit_country_blocked" -eq 1 ]; then
+			if declare -F _capture_first_fault >/dev/null 2>&1; then
+				_capture_first_fault "EXIT_COUNTRY_BLOCKED" "vpn" "exit=${health}"
+			fi
 			_exit_country_blocked=0
 			_healthy_consecutive=0
 			fail_count=$FAIL_THRESHOLD
@@ -8949,6 +11930,9 @@ while true; do
 				_cn_consecutive=0
 				_transit_grace_ts=0
 				_healthy_consecutive=0
+				if declare -F _resolve_first_fault_episode >/dev/null 2>&1; then
+					_resolve_first_fault_episode "vpn"
+				fi
 			fi
 			# Reset backoff only on genuine recovery, not blocked-exit
 			if [ "$FAIL_THRESHOLD" -ne "$FAIL_THRESHOLD_BASE" ]; then
@@ -8960,22 +11944,26 @@ while true; do
 		_patch_surflare_icmp_lan
 		_patch_surflare_self_dial_guard
 
-		# Ensure sw_lan_tproxy is loaded AND in tproxy shape on every
-		# healthy tick.  Table missing: first-connect load.  Table
-		# tombstoned (REJECT in place of tproxy rules): proxy-death
-		# tombstone with no following reconnect -- health probes ride
-		# the router OUTPUT path, so a healthy verdict does not prove
-		# the LAN plane works.  Gate on shape, not just presence.
-		if _lan_tproxy_needs_restore; then
-			_restore_tproxy
-			_update_bypass_devices
-		fi
+		# Ensure killswitch precedes sw_lan_tproxy reload (so _install_killswitch
+		# cannot wipe Zoro DNS rules or bypass_src populated alongside tproxy),
+		# and verify sw_lan_tproxy shape on every healthy tick between
+		# HEALTH_START and _install_cn_dns_direct.
+		_healthy_ks_rebuilt=0
 		if _killswitch_needs_install; then
 			if _install_killswitch; then
 				_killswitch_armed=1
+				_healthy_ks_rebuilt=1
+				_update_killswitch_server_ips
+				_clear_zoro_restore_stamp
 			else
 				log "WARN: killswitch install failed -- IP leak protection inactive"
 			fi
+		fi
+		if _lan_tproxy_needs_restore; then
+			_restore_tproxy
+			_update_bypass_devices
+		elif [ "$_healthy_ks_rebuilt" -eq 1 ]; then
+			_update_bypass_devices
 		fi
 		_ensure_gmail_smtp_ks
 		_ensure_surflare_control_ks
@@ -8998,6 +11986,9 @@ while true; do
 				_tproxy_503=$(jq -r '.tproxy.categories.http_503 // 0' "$NODE_HEALTH_FILE" 2>/dev/null || echo 0)
 				case "${_tproxy_503}" in ''|*[!0-9]*) _tproxy_503=0 ;; esac
 				if [ "${_tproxy_503:-0}" -ge "$TPROXY_503_ROTATE_THRESHOLD" ]; then
+					if declare -F _capture_first_fault >/dev/null 2>&1; then
+						_capture_first_fault "TPROXY_503_DEGRADED" "vpn" "http_503=${_tproxy_503}"
+					fi
 					log "Relay degraded: ${_tproxy_503} tproxy 503 in health window, rotating"
 					fail_count=$FAIL_THRESHOLD
 					_tproxy_503_cooldown_until=$(( _now + TPROXY_503_COOLDOWN ))
@@ -9036,8 +12027,12 @@ while true; do
 		fi
 		_zoro_uplink_alert
 		_zoro_mode_loss_alert
+		_zoro_polled_this_cycle=1
 
 	elif [ "$health" = "CN" ]; then
+		if declare -F _capture_first_fault >/dev/null 2>&1; then
+			_capture_first_fault "CN_EXIT" "vpn" "cn_consecutive=$((_cn_consecutive + 1))"
+		fi
 		# CN exit detected: tunnel broken (exit IP == ISP IP).
 		# ISP IP baseline check is done in check_vpn_health() at detection time.
 		# Track consecutive CN across rotations: if every candidate has been
@@ -9050,6 +12045,7 @@ while true; do
 		_run_advisory_diagnosis "$health" "" "$_auth_expired_this_cycle"
 		_send_diagnosis_alert "$health"
 		if [ "$_cn_consecutive" -ge "${#NODE_CANDIDATES[@]}" ]; then
+			_poll_zoro_monitors_once "$health"
 			_enter_storm_cooldown "cn-exit-all-nodes"
 			_cn_consecutive=0
 		else
@@ -9078,6 +12074,9 @@ while true; do
 				transient_count=0
 			fi
 		elif _control_probe; then
+			if declare -F _capture_first_fault >/dev/null 2>&1; then
+				_capture_first_fault "PROBE_TIMEOUT" "vpn" "all_external_probes_timed_out"
+			fi
 			# Local network OK + all probes timed out = VPN tunnel down.
 			# Escalate directly to fail_count (bypasses transient accumulation).
 			fail_count=$((fail_count + 1))
@@ -9126,12 +12125,18 @@ while true; do
 	_now_fw4=$(date +%s)
 	if [ $((_now_fw4 - ${_fw4_last_check:-0})) -ge "$FW4_CHECK_INTERVAL" ]; then
 		_fw4_last_check=$_now_fw4
-		_check_fw4_health || _recover_fw4
+		if _check_fw4_health; then
+			if declare -F _resolve_first_fault_episode >/dev/null 2>&1; then
+				_resolve_first_fault_episode "fw4"
+			fi
+		else
+			_recover_fw4
+		fi
 	fi
 
 	_manage_trace "$health"
 	_check_trace_alive
-	_run_observability_probes
+	_run_observability_probes "$health"
 
 	# -- Shared reconnect path -----------------------------------------------
 	# Triggered by: LOCAL_FAIL (immediate), CN failure, or transient escalation
@@ -9152,6 +12157,7 @@ while true; do
 		_reconnect_window_count=$((_reconnect_window_count + 1))
 		if [ "$_reconnect_window_count" -gt "$RECONNECT_RATE_MAX" ]; then
 			log "Reconnect rate exceeded (${_reconnect_window_count}/${RECONNECT_RATE_MAX} in ${RECONNECT_RATE_WINDOW}s)"
+			_poll_zoro_monitors_once "${health:-unknown}"
 			_enter_storm_cooldown "reconnect-rate-limit"
 			_reconnect_window_start=0
 			_reconnect_window_count=0
@@ -9186,7 +12192,7 @@ while true; do
 			_send_alert "VPN reconnecting" \
 				"fail=${fail_count} node=${NODE} health=${health}" \
 				"no" "flap:vpn"
-			_stats_reconnects=$((_stats_reconnects + 1))
+			_stats_reconnects=$((${_stats_reconnects:-0} + 1))
 			date +%s > /run/surflare_last_reconnect 2>/dev/null || true
 			rm -f /run/surflare_auth_fail_signal 2>/dev/null || true
 			connect_vpn
@@ -9198,6 +12204,7 @@ while true; do
 				rm -f /run/surflare_auth_fail_signal
 				if [ "$_signal_type" = "subscription" ]; then
 					log "Subscription expired, entering 1h cooldown (reconnect will not help)"
+					_poll_zoro_monitors_once "${health:-unknown}"
 					sleep 3600 9>&- 200>&- &
 					storm_sleep_pid=$!; wait "$storm_sleep_pid" || true; storm_sleep_pid=""
 					continue
@@ -9225,6 +12232,9 @@ while true; do
 				log "Post-reconnect health: ${new_health:-failed}"
 				if [ "$new_health" = "OK" ] || \
 				   { ! _health_is_failure "$new_health" && [ -n "$new_health" ]; }; then
+					if declare -F _resolve_first_fault_episode >/dev/null 2>&1; then
+						_resolve_first_fault_episode "vpn"
+					fi
 					stop_packet_trace >/dev/null 2>&1
 					fail_count=0
 					reconnect_count=0
@@ -9249,9 +12259,11 @@ while true; do
 					_restore_tproxy
 					_block_unreachable_doh
 					if [ "$POST_RECONNECT_DNS_FLUSH" -eq 1 ] && [ "$PLATFORM" = "router" ]; then
-						/etc/init.d/smartdns restart >/dev/null 2>&1 &&
-							killall -HUP dnsmasq 2>/dev/null &&
-							log "DNS cache flushed after reconnect" || true
+						if _smartdns_bounce_and_flush; then
+							log "DNS cache flushed after reconnect"
+						else
+							log "WARN: DNS cache flush after reconnect incomplete"
+						fi
 					fi
 					_update_bypass_devices
 					_patch_surflare_icmp_lan
@@ -9266,6 +12278,7 @@ while true; do
 					if [ "$reconnect_count" -ge "$STORM_MAX" ]; then
 						# _enter_storm_cooldown already resets all counters
 						# (reconnect_count, fail_count, transient_count).
+						_poll_zoro_monitors_once "${new_health:-failed}"
 						_enter_storm_cooldown "reconnect-health-anomalous"
 					fi
 				fi
@@ -9279,98 +12292,21 @@ while true; do
 				fi
 				maybe_reprobe_transit
 				if [ "$reconnect_count" -ge "$STORM_MAX" ]; then
+					_poll_zoro_monitors_once "${health:-unknown}"
 					_enter_storm_cooldown "connect-failure"
 					transient_count=0
 				fi
 			fi
 		fi		# closes rate-check else
 	fi
+	_poll_zoro_monitors_once "${health:-unknown}"
 
-	# Sync auto_bypass IPs to dns_enforce (devices may appear/expire between reconnects)
-	_sync_dns_enforce_bypass
+	# Reconcile IPv4 device bypass even after the first lease fills the set.
+	_reconcile_bypass_ipv4 >/dev/null ||
+		log 'WARN: IPv4 device bypass refresh deferred'
 
-	# Repopulate bypass_devices if hotplug or firewall restart emptied the set.
-	# Cost: one nft list + grep per cycle (~1ms). Full refresh only when empty.
-	if [ -s "$BYPASS_LAN_MACS_FILE" ] && \
-	   nft list table inet sw_lan_tproxy >/dev/null 2>&1 && \
-	   ! nft list set inet sw_lan_tproxy bypass_devices 2>/dev/null | grep -qE '[0-9]+\.[0-9]'; then
-		log "bypass_devices empty (hotplug rebuild?), repopulating"
-		_update_bypass_devices
-	fi
-
-	# bypass_src is what the killswitch forward chain actually reads, and it
-	# is not rebuilt with the table the way bypass_devices is.  After a
-	# restart it stays empty until the next VPN reconnect, so a device that
-	# is meant to bypass gets rejected and logged the whole time.
-	#
-	# Try once, then stop.  _update_bypass_devices flushes the set and only
-	# refills it when a bypass MAC resolves, so while none resolve (DHCP
-	# lease not in yet) the set stays empty.  A plain emptiness test would
-	# call it again every cycle, flushing the set forever.  One failed try
-	# suppresses further tries until the set is seen non-empty, which is
-	# what a reconnect or a later lease leaves behind.
-	if [ -s "$BYPASS_LAN_MACS_FILE" ] && \
-	   nft list table inet killswitch >/dev/null 2>&1; then
-		if nft list set inet killswitch bypass_src 2>/dev/null | grep -qE '[0-9]+\.[0-9]'; then
-			_bypass_src_tried=0
-		elif [ "${_bypass_src_tried:-0}" -eq 0 ]; then
-			log "bypass_src empty, repopulating"
-			_update_bypass_devices
-			_bypass_src_tried=1
-		fi
-	fi
-
-	# IPv6 prefixes change without a reconnect.  Compare the addresses
-	# the neighbor table has for the bypass MACs with the set, and
-	# refill when they differ.  An empty neighbor list is not a
-	# difference: the table is briefly empty while a host is quiet.
-	if [ -s "$BYPASS_LAN_MACS_FILE" ] && \
-	   nft list table inet sw_lan_tproxy >/dev/null 2>&1; then
-		_live6=$(ip -6 neigh show dev br-lan 2>/dev/null | awk '
-			BEGIN { IGNORECASE = 1 }
-			$1 ~ /^fe80/ { next }
-			{
-				line = " " toupper($0) " "
-				if (line !~ / (REACHABLE|STALE|DELAY|PROBE) /)
-					next
-				for (i = 1; i < NF; i++)
-					if ($i == "lladdr") addr[tolower($(i+1))] = addr[tolower($(i+1))] " " $1
-			}
-			END { for (m in addr) print m, addr[m] }')
-		_want6=""
-		while IFS= read -r _line; do
-			_mac=$(echo "$_line" | awk '{print tolower($1)}' | tr -d '\r')
-			case "$_mac" in '#'*|'') continue ;; esac
-			_hit=$(echo "$_live6" | awk -v m="$_mac" '$1==m{$1=""; print}')
-			[ -n "$_hit" ] && _want6="$_want6 $_hit"
-		done < "$BYPASS_LAN_MACS_FILE"
-		_have6=$(nft list set inet sw_lan_tproxy bypass_devices6 2>/dev/null) && _ok6=1 || _ok6=0
-		_havek=$(nft list set inet killswitch bypass_src6 2>/dev/null) && _okk=1 || _okk=0
-		_pat='([0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}(\.[0-9]{1,3}){0,4}'
-		_have6=$(printf '%s\n' "$_have6" | grep -oE "$_pat")
-		_havek=$(printf '%s\n' "$_havek" | grep -oE "$_pat")
-		_ws=$(echo "$_want6" | tr ' ' '\n' | grep . | sort -u | tr '\n' ' ')
-		_hs=$(echo "$_have6" | tr ' ' '\n' | grep . | sort -u | tr '\n' ' ')
-		_hk=$(echo "$_havek" | tr ' ' '\n' | grep . | sort -u | tr '\n' ' ')
-		# Each set is filled on its own.  An address can be in the tproxy
-		# set and still missing from the killswitch set, and the forward
-		# chain rejects it there.
-		_miss_t=""; _miss_k=""
-		for _a in $_ws; do
-			case " $_hs " in *" $_a "*) ;; *) _miss_t="$_miss_t $_a" ;; esac
-			case " $_hk " in *" $_a "*) ;; *) _miss_k="$_miss_k $_a" ;; esac
-		done
-		if [ "$_ok6" = 1 ] && [ -n "$_miss_t" ]; then
-			log "bypass_devices6 missing $_miss_t"
-			nft add element inet sw_lan_tproxy bypass_devices6 \
-				"{ $(echo $_miss_t | tr ' ' ',') }" 2>/dev/null || \
-				log "WARN: bypass_devices6 add failed ($_miss_t)"
-		fi
-		if [ "$_okk" = 1 ] && [ -n "$_miss_k" ]; then
-			nft add element inet killswitch bypass_src6 \
-				"{ $(echo $_miss_k | tr ' ' ',') }" 2>/dev/null || true
-		fi
-	fi
+	# IPv6 prefixes change without a reconnect.
+	_reconcile_bypass_ipv6
 
 	# Adaptive interval -- shorter poll when degraded for faster recovery.
 	# 10s floor: probe overlap possible (7 x 12s max-time) but each cycle

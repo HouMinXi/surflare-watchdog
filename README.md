@@ -8,22 +8,34 @@ internal urltest results for real-time node health — zero VPN disruption requi
 
 ## DNS cache guard
 
-SmartDNS writes one resolved address per lookup into the guarded nftables
-caches (`cn_domain_ips`, `cn6_domain_ips`, `surflare_control`, `gmail_smtp`,
-`gmail_smtp6`). A wider element there makes the tproxy table treat a whole
-address block as domestic while the killswitch table does not accept it, which
-blackholed GitHub and Google on 2026-11-11.
+SmartDNS writes individual resolved addresses per lookup into five dynamic DNS
+host-cache sets (`cn_domain_ips`, `cn6_domain_ips`, `surflare_control`,
+`gmail_smtp`, `gmail_smtp6`). In SmartDNS builds where concurrent resolver
+threads share one unlocked netlink socket without `nlmsg_seq` matching (such as
+`1.2026.07.07-1842`), `_nftset_get_flags()` races omit the closing
+`NFT_SET_ELEM_INTERVAL_END` (`IP+1`) element; on `flags interval` sets backed by
+`nft_set_rbtree`, kernel `nft_rbtree_commit()` merges orphan start entries into
+wide `[IP_A, next_IP)` spans on one table while the peer table keeps single
+IPs (which blackholed GitHub and Google on 2026-11-11), and single-byte end
+increment drops `.255` and `:xxff` addresses. All five dynamic DNS host-cache
+sets now use non-interval `flags timeout; timeout 1h;` hash sets while prefix
+sets (`cn_direct`, `cn6_direct`, `bypass_ipv4`, `bypass_ipv6`, `ts_control`,
+`lan_ranges`, `lan6_ranges`) retain `flags interval`. `_killswitch_needs_install`
+migrates pre-existing interval-typed host sets in `killswitch` from the
+embedded heredoc (and `_install_killswitch()` atomically mirrors valid
+single-host entries from live `sw_lan_tproxy` so independent `killswitch`
+rebuilds cannot drop cached flows), while `_cleanup_on_startup` and
+`_lan_tproxy_needs_restore` migrate `sw_lan_tproxy` host sets when a valid
+non-interval template is present on disk.
 
-The watchdog inspects those caches once per `CN_DOMAIN_GUARD_INTERVAL` seconds
-whenever the loop reaches its normal path; diagnostic mode and probe deferral
-skip the whole cycle. It repairs a defect by rebuilding the affected set: one
-transaction flushes every configured copy and adds back the union of the
-healthy entries. Deleting
-only the offending element was rejected on the router at the time the guard was
-written; rebuilding is kept because it repairs both copies in a single
-transaction either way. A set whose peer copy is missing, or whose listing cannot be
-parsed, is skipped and paged instead of narrowed, because rebuilding from a
-partial view is what creates the one-sided state the guard exists to remove.
+The watchdog also keeps `_guard_cn_domain_ranges()` active once per
+`CN_DOMAIN_GUARD_INTERVAL` seconds whenever the loop reaches its normal path;
+diagnostic mode and probe deferral skip the whole cycle. It repairs a defect by
+rebuilding any affected set in one transaction (flushing every configured copy
+and adding back the union of healthy entries) rather than deleting individual
+elements. A set whose peer copy is missing, or whose listing cannot be parsed,
+is skipped and paged instead of narrowed, because rebuilding from a partial view
+is what creates the one-sided state the guard exists to remove.
 
 Pages are throttled per outcome and cause. The repaired page stays off the
 fallback channel. A missing peer copy, a missing table, or a listing that
@@ -855,42 +867,163 @@ while the rule may remain would blackhole LAN TCP.
 
 `check` is read-only. `probe_scope=socks` means the probe uses xray's SOCKS
 inbound `127.0.0.1:7890`, not the LAN tproxy path; its success proves the xray
-outbound, not that LAN clients are already using it. It prints `mode`, `nft`,
-`probe_scope`, `route`, `xray_listening`, `fallback`, `order`, `dns`,
-`probe_http`, and `probe`. `dns` covers the five rules that keep the router's
-own DNS on the same exit as the data path: `ok`; `missing` when one of them is
+outbound, not that LAN clients are already using it. When the four inspected
+chains are present (`nft=ok`), it prints `mode`, `nft`, `probe_scope`, `route`,
+`xray_listening`, `fallback`, `order`, `dns` (omitted on the two `mode=unknown`
+paths and on clean `mode=off`), `probe_http`, and `probe`. When a required parent
+table or chain is absent while `/etc/zoro-exit.requested` is `on`, it exits `4`
+early with `mode=lost`, `nft=missing`, `probe_scope=socks`, `reason=no-table`,
+`probe_http=skipped`, and `probe=skipped` (omitting `route`, `xray_listening`,
+`fallback`, `order`, and `dns`). `dns` is a compatibility field for the presence
+and ordering of the five installed router DNS rules, not proof that a query used
+Zoro. Destination- and interface-scoped exemptions are intentionally preserved.
+The separate DNS observation prints `probe_dns_scope=router-external-ipv4-udp`,
+`probe_dns_target`, `probe_dns=ok|fail|skipped`, `probe_dns_egress=unverified`,
+and `dns_lan=not-checked`, plus `probe_dns_reason` when the probe could not run.
+`probe_dns_target` is the resolver the probe body actually sends to, printed from
+the same constant the body reads, so a repointed probe cannot keep claiming the
+documented scope. `probe_dns=ok` means that query received a matching transaction
+id; it does not validate the full answer or identify its exit. `probe_dns=fail`
+means the probe ran and did not get that reply; `probe_dns=skipped` means no verdict
+was reached: the interpreter could not run (`probe_dns_reason=interpreter-unavailable`)
+or the probe broke before a verdict (`probe_dns_reason=probe-error`). `probe=ok` therefore means
+the SOCKS HTTP probe and this limited DNS check passed, not end-to-end LAN or Zoro
+DNS egress acceptance. Return codes are 0, 1, 2, 3, or 4 (`reason=no-table` when a
+required parent table or chain is absent while requested `on`). The block is printed
+by `check` whether or not the probe ran, and by `status` always as `skipped`; its
+position within the output is not part of the contract, so parse by key.
+
+The rule-state field `dns` reports
+`ok`; `missing` when a required rule is
 gone; `misplaced` when a rule that can take DNS comes first -- a port-53 rule in
 any spelling, or a rule that sets a mark, which is how the chain ends
 (`meta l4proto { tcp, udp } meta mark set 0x1 accept` matches every DNS packet);
 `residue` when the switch is asked off but our rules are still installed. Those
 three broken states exit 1. `fallback=ok` means the Surflare `:10800` rule
 string is present, not that Surflare is passing traffic. `mode=lost` means the
-requested state in `/etc/zoro-exit.requested` is `on` but the rule is gone. It
-exits 0 for a healthy on-state or a deliberate off, 1 for a broken on-state, for
-`mode=lost`, or for an off that left residue, 2 for usage, or 3 when nft state is
-unreadable or the requested state is unrecognized (`mode=unknown`). A Surflare
+requested state in `/etc/zoro-exit.requested` is `on` but the rule or a parent
+table/chain is gone. `check` exits 0 for a healthy on-state or a deliberate off,
+1 for a broken on-state, for `mode=lost` with tables intact, or for an off that
+left residue, 2 for usage, 3 when nft state is unreadable or the requested state
+is unrecognized (`mode=unknown`), or 4 with `reason=no-table` when a required
+parent table or chain is missing while requested `on`. A Surflare
 table rebuild removes the inserted rule; the watchdog puts it back on its own.
 `status` prints `mode`, `nft`, `route`, `xray_listening`, `surflare_10800`,
 `order`, and `dns` whenever the mode is not `off`. It exits 1 for a missing
 requested data rule, 4 with `reason=no-table` when a required parent is absent,
 and 3 for an unreadable snapshot or unknown request (`mode=unknown`).
 
+Two ownership models, decided by who declares the chain.
+
+In the classifier chain `inet sw_lan_tproxy prerouting`, which this CLI manages,
+the tag marks its slot: a tagged rule there is replaced by `on` and `ensure` and
+removed by `off`, including stale variants that carry an extra selector. Nothing
+tagged in that chain is reported as preserved, because the writers do not preserve
+it.
+
+In the shared chains (`inet surflare`, `inet killswitch`), declared by the watchdog
+template, ownership is decided by the complete body. A tagged rule whose body is
+not what this CLI installs is left in place, and `off` prints
+`preserved_tagged_rules=<n>` with a warning, so a removal that keeps a foreign
+tagged rule is reported rather than passed off as clean. `check` and `status` print
+the same count when the required chains are present and readable; both return 4
+early with `reason=no-table` if a parent table/chain is missing while requested `on`
+(`check` still prints the `probe_dns_*` block and any non-zero `preserved_tagged_rules`
+from remaining readable chains, whereas `status` omits `preserved_tagged_rules` on
+early return).
+
+An operator-added `counter` or `log` statement is decoration and does not change
+ownership. `quota` does not: it changes what the rule matches, so a rule carrying
+one is neither accepted as the installed rule nor removed as a foreign one.
+Rule ownership, protocol classification, and data-rule detection also normalize
+numeric protocol renderings (`meta l4proto 6/17`, `ip protocol 1`,
+`ip6 nexthdr 58`, `meta nfproto 2/10`) emitted when `/etc/protocols` is absent or
+under `nft -nn`.
+
+The daemon watches the classifier data rule (not the shared-chain DNS pair). While
+`/etc/zoro-exit.requested` says `on`, it
+pages `surflare: Zoro uplink down` when the Zoro SOCKS uplink stops answering, but
+only after matching the complete installed data rule (`iifname br-lan`, IPv4, TCP,
+`tproxy ip to :<ZORO_TPROXY_PORT>`, `meta mark set <ZORO_TPROXY_MARK>`,
+`ct mark set 0x00000200`) rather than the tag alone, and it tolerates a `counter`
+or a `log` in any position. `tests/test_zoro_uplink_alert.sh` reconstructs both strings and
+fails unless the daemon's expected rule equals the CLI's own, fragment for
+fragment, so a one-sided change cannot pass; it also covers a counter-rendered
+rule and a prefixed look-alike that contains the whole rule.
+
 `off` exits 5 with `reason=service-stop-failed` when the service will not stop
 (4 stays the contention code), and `on --repair` exits 3 with `health=unknown`
 when the request file cannot be read, matching `ensure` instead of guessing
 `off`.
 
+### Sessionless mode (`SESSION_MODE=retired`)
+
+Setting `SESSION_MODE=retired` in `/etc/surflare/mode.conf` (default `surflare`)
+retires the Surflare session dependency (`surflare` / `surflare-proxy` / `:10800`)
+so the watchdog acts purely as the household firewall and Zoro primary manager:
+- Startup and the main loop skip `surflare` binary checks, proxy adoption, ISP
+  IP fetches, VPN connects/reconnects, storm cooldowns, and release upgrades.
+- `_restore_tproxy` and `hotplug-nftables-20-surflare-lan-tproxy` swap the LAN
+  `:10800` catch for a fail-closed IPv4 TCP `reject with tcp reset` anchor
+  while keeping CN direct, device bypass, and QUIC reject rules intact.
+- `_ensure_retired_substrate` maintains `inet surflare` (`output` `type route`
+  and `prerouting` `type filter`) with local, loopback, `0xff`, `@lan_ranges`,
+  and `@cn_output` exemptions plus a router TCP `0x2` mark catch-all so Zoro's
+  DNS and data rules work identically without an active Surflare session.
+- `surflare-bootlock` skips arming only when `inet killswitch` contains active
+  `reject` rules in both `forward` and `output` chains (an empty table no
+  longer disables boot lock), and retains `surflare_boot_lock` past
+  `BOOTLOCK_TIMEOUT` when `SESSION_MODE` is `retired` or `unknown` until an
+  active killswitch replaces it.
+- `stop_service()`, `cleanup()`, `deadman()`, and `--teardown` preserve all
+  household nft tables when `SESSION_MODE=retired`; when `SESSION_MODE` is
+  `unknown` (unrecognized syntax, unreadable, non-regular, or dangling-symlink
+  `mode.conf`), startup fails closed and `--teardown`, `cleanup()`,
+  `stop_service()`, `deadman()`, and `hotplug` refuse destructive teardown or
+  `:10800` loading (`--teardown-all` remains the explicit override), while
+  `--retire-session` performs a one-shot transition from session mode (refusing
+  to run while another `surflare-watchdog` instance holds the singleton lock).
+  `zoro-exit` `on` and `off` accept the retired IPv4 reject anchor (plus active
+  `killswitch` for `off`) without `--force`, and fail closed on unrecognized
+  `SESSION_MODE` values.
+
+### Versioned bundle deployment (`scripts/surflare_deploy.sh`)
+
+`scripts/surflare_deploy.sh` deploys a version-locked multi-file bundle resolved
+from `scripts/installed-files.list` (the 6-file core release contract bundle by
+default, or the full manifest with `--all`), rejecting bare single-file
+arguments. Before mutating live files, it validates script syntax, checks
+`NODE=`/`TRANSIT=` parity, verifies staged tarball SHA-256 checksums, snapshots
+existing targets into `/etc/surflare/rollback-<release>/prev/` with a
+standalone `rollback.sh`, and prompts. Each release is unpacked into an immutable
+directory `/etc/surflare/releases/<release>/` (with `.bundle-release`), target
+paths become relative symlinks through `/etc/surflare/current`, and `/etc/surflare/current`
+flips atomically in one `mv -T -f` step so mixed generations are never exposed on
+disk across install or rollback; running consumers (`surflare_watchdog.sh`,
+`20-surflare-lan-tproxy`, and `/etc/init.d/surflare-watchdog`) resolve
+`/proc/$$/fd/*` to stay pinned to their own release root across live
+`--no-restart` upgrades (refusing `--no-restart` if an unpinned legacy daemon
+is live, and stopping the old daemon cleanly before switching when restarting).
+During install it arms an on-box detached deadman timer
+(`/run/surflare_deploy.pending`) that runs `rollback.sh --deadman` if SSH drops
+before post-restart PID, checksum/mode, and `zoro-exit` checks write
+`COMMITTED`. Standalone `rollback.sh` (without `--deadman`) or
+`surflare_deploy.sh --rollback` still restores the previous bundle even after
+confirmation. During install or post-deploy verification failures, the client
+reports exit `1` (`ROLLBACK VERIFIED`) when rollback is confirmed, `2`
+(`ROLLBACK FAILED`) when rollback fails, and `3` (`UNKNOWN OUTCOME`) on
+mid-flight disconnect or unconfirmed state; under `surflare_deploy.sh --rollback`,
+it exits `0` on `ROLLBACK VERIFIED`, `1` when no active rollback snapshot is
+found, `2` on `ROLLBACK FAILED`, and `3` on `UNKNOWN OUTCOME`.
+
 `on`, `off` and `ensure` share `/var/lock/zoro-exit.lock`. CLI contention
 waits about four seconds, then exits 4 with `health=busy`. The CLI holds that lock
-for the whole of each mutation. The watchdog takes it at five enrolled destructive
-sites written as `nft_apply_locked` arguments, and the DNS fallback cleanup takes
-it around its own listing and deletes. Its other enrolled writes run without it,
-serialized by the daemon being single-instance rather than by the lock. The
-manifest's `wrapped` flag records only the syntactic property -- the call is
-written as an `nft_apply_locked` argument -- so it reads five while the daemon has
-six lock-protected behaviours. Of the 112 enrolled sites, those five are wrapped
-and the other 107 break down as 38 table/chain/set writes, 31 rule writes, 17
-element updates, 18 `nft -f` batch loads and 3 wrapper calls. Read-only `list`
+for the whole of each mutation. The watchdog takes it at seven enrolled write
+sites through `nft_apply_locked`; the DNS fallback cleanup also takes it around
+its listing and deletes. The manifest's `wrapped` flag counts calls to that
+wrapper, not the cleanup. Of the 113 enrolled sites, seven are wrapped and the
+other 106 break down as 38 table/chain/set writes, 34 rule writes, 15 element
+updates, 16 `nft -f` batch loads and 3 wrapper calls. Read-only `list`
 calls are enrolled too and fall inside those buckets, so the totals count call
 sites, not writes. What the lock protects is the CLI-versus-daemon race, not every
 daemon write.
@@ -954,6 +1087,53 @@ consecutive deferrals for the same cause page with that cause, including
 missing parent tables reported by the CLI status entry. Off/cleaned
 verdicts are not logged as restoration.
 
+A failed Zoro uplink probe sends an asynchronous alert without removing the
+manual rule. It records both the HTTP status code and the `curl` exit code
+(`HTTP <code> (curl exit <rc>)`) so a non-zero transfer failure cannot hide
+behind a stale response code, and Zoro uplink/mode-loss monitoring continues
+even while Surflare health is outside `OK` (including during storm cooldowns).
+The one-hour suppression window starts only after `_deliver_alert` reports
+success, for both `zoro_uplink_down.stamp` and `zoro_mode_lost.stamp`. A failed
+delivery retries on the next scheduled check without writing a stamp. Workers
+serialize per channel on `ZORO_ALERT_STAMP_DIR` (directory lock for uplink and
+`zoro_mode_lost.stamp.lock` for mode-loss) under `flock` and recheck the success
+stamp while holding their lock so overlapping workers do not duplicate or starve
+cross-channel pages. If locking or state storage is unavailable, the worker logs
+a warning and still attempts delivery without claiming suppression.
+
+Alert delivery (`_deliver_alert`) uses two independent out-of-band routes when
+the monitored exit is down: the primary LAN alert bridge on W1
+(`deploy/x500/alert-bridge.py` on `:8377`, dialed with `--noproxy '*'` and
+requiring a non-empty bridge `"status"` JSON payload) which forwards via LAN
+bypass and `fw4` masquerade, and a direct CN WAN ServerChan fallback resolved via
+`cn_dns_direct` and exempted via `@cn_output`/`@bypass_ipv4`. ServerChan enforces
+`SERVERCHAN_DAILY_CAP` under `flock` with rollback on failed sends and rejects
+empty bodies, HTML error pages, and non-zero/missing `"code"`/`"errno"` status
+even on HTTP 200.
+
+## First-Fault Capture and Latest-State Separation
+
+Synchronous pre-recovery snapshots live under `FIRST_FAULT_DIR`
+(default `/var/log/surflare/first-fault`, `0700` directory / `0600` files) and
+are recorded before destructive recovery (`_remove_surflare_table`,
+`ip rule del`, `connect_vpn`, `firewall reload`, or `zoro-exit ensure`) mutates
+live state across failure onsets (`AUTH_EXPIRED`, `LOCAL_FAIL`, `TCP_BLOCK`,
+`PROXY_BROKEN`, `CN_EXIT`, `PROBE_TIMEOUT`, `WIFI_CRASH`, `EXIT_COUNTRY_BLOCKED`,
+`TPROXY_503_DEGRADED`, `FW4_MASQUERADE_MISSING`, `ZORO_MODE_LOST`, and
+`ZORO_UPLINK_DOWN`). Synthetic test injections (`_INJECT_FAULT`) are excluded.
+
+- `first_fault.json` stays pinned to the initial unresolved fault for
+  `FIRST_FAULT_RETENTION_S` (default `86400`s) across cascading faults, later
+  healthy `/var/log/surflare/diag_state.json` exports, backward clock steps,
+  and daemon restarts.
+- `current_episode.json` tracks the latest distinct episode onset after prior
+  episodes resolve on confirmed recovery, while `incidents/` retains up to
+  `FIRST_FAULT_MAX_RECORDS` (default `10`) within-contract snapshots without
+  evicting unexpired records.
+- `/var/log/surflare/diag_state.json` remains the separate latest-state view
+  consumed by advisory diagnosis and monitoring scripts, and
+  `/var/log/surflare_events.jsonl` remains unchanged.
+
 The host-only `scripts/check-nft-locked-writes.sh` uses Python and `shfmt`
 (`SHFMT` may name an existing binary). It inventories exact shell command sites
 in both programs that write nft under the shared lock -- the daemon
@@ -992,7 +1172,7 @@ which names a file that is gone fails the gate, and a missing formatter or a fai
 because a path may contain spaces. `--report` prints the current counts without
 judging them.
 
-The repository is not shfmt-formatted today: 124 files carry 14 005 changed
+The repository is not shfmt-formatted today: 114 files carry 12 836 changed
 lines between them. The gate therefore ratchets — it stops the tree getting worse
 and leaves a whole-tree reformat as its own change, since that rewrites every line
 of those files and every branch open at the time.
@@ -1124,6 +1304,13 @@ flushes the entire nftables ruleset, deleting the surflare and
 Bypassed devices are synced to killswitch `bypass_src` (forward accept) and
 `dns_enforce vpn_bypass` (DNS exemption). No log pollution: `ks-fwd-mon`
 is short-circuited by `bypass_src accept` before the log rule.
+
+The watchdog checks the configured IPv4 addresses and current leases each
+maintenance cycle, even if the bypass sets are already nonempty. It sends
+only changed sets in one transaction. An unavailable or recently rewritten
+lease file defers the update until a later cycle. To remove entries from
+the MAC list, edit the list; deleting the file is not a request to clear
+existing exemptions.
 
 **DTLS-only bypass** (UDP 443 detection, no config needed):
 

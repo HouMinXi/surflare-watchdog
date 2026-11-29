@@ -34,7 +34,7 @@ variant() {
 		new=$(cat "tests/fixtures/inject/${new#@}.new")
 		;;
 	esac
-	/usr/bin/python3 - "$SRC" "$TMP/$name.sh" "$old" "$new" <<'PY' 
+	/usr/bin/python3 - "$SRC" "$TMP/$name.sh" "$old" "$new" <<'PY'
 import io, sys
 src, dst, old, new = sys.argv[1:5]
 text = io.open(src, encoding="utf-8").read()
@@ -163,7 +163,7 @@ variant j22 '	_self_dial_report "$first" "insert failed: $first"' '	_self_dial_r
 expect_red "nft stderr dropped from the warning" "$TMP/j22.sh" "nft's stderr"
 
 # --- the listing loses -a, so no handle is ever parsed -----------------
-variant j23 'if ! listing=$(nft -a list chain inet surflare output 2>/dev/null); then' 'if ! listing=$(nft list chain inet surflare output 2>/dev/null); then'
+variant j23 @j23 @j23
 expect_red "listing loses -a" "$TMP/j23.sh" "across three ticks"
 
 # --- the chain's own handle is taken for the first rule's ---------------
@@ -178,4 +178,7 @@ expect_red "delete stops verifying the handle" "$TMP/j25.sh" "rebuilt under it"
 variant j26 @j26 @j26
 expect_red "whole-table probe reinstated" "$TMP/j26.sh" "whole-table listing"
 
-[ "$fail" -eq 0 ] && echo "ALL INJECTIONS DETECTED" || { echo "INJECTION GAPS"; exit 1; }
+[ "$fail" -eq 0 ] && echo "ALL INJECTIONS DETECTED" || {
+	echo "INJECTION GAPS"
+	exit 1
+}

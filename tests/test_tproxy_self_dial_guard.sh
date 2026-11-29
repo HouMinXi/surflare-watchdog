@@ -17,8 +17,14 @@ FUNC=_patch_surflare_self_dial_guard
 
 PASS=0
 FAIL=0
-ok()  { PASS=$((PASS + 1)); echo "PASS: $1"; }
-bad() { FAIL=$((FAIL + 1)); echo "FAIL: $1"; }
+ok() {
+	PASS=$((PASS + 1))
+	echo "PASS: $1"
+}
+bad() {
+	FAIL=$((FAIL + 1))
+	echo "FAIL: $1"
+}
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
@@ -32,10 +38,28 @@ awk -v fn="$FUNC" '
 	keep && index($0, fn "() {") == 1 { inside = 1 }
 	keep { print }
 	inside && /^}$/ { exit }
-' "$WD" > "$TMP/funcs.sh"
+' "$WD" >"$TMP/funcs.sh"
+# The hook now re-applies the local-destination DNS bypass as its first step,
+# so that family has to be in the harness too.  Without it the call dies as
+# `command not found` and this suite still reports 34 passed, which is exactly
+# how a dead call site looked green on the first attempt at this change.
+awk '
+	/^_DNS_LOCAL_TAG=/ { keep = 1 }
+	keep { print }
+	keep && /^_dns_local_note_clear\(\) \{/ { inside = 1 }
+	inside && /^}$/ { exit }
+' "$WD" >"$TMP/dnsfuncs.sh"
 
+if [ -s "$TMP/dnsfuncs.sh" ] && grep -q '^_ensure_dns_local_bypass() {' "$TMP/dnsfuncs.sh" &&
+	grep -q '^_dns_local_note_clear() {' "$TMP/dnsfuncs.sh"; then
+	echo "extracted the DNS bypass family from $WD ($(wc -l <"$TMP/dnsfuncs.sh") lines)"
+else
+	echo "FAIL: could not extract the DNS bypass family from $WD"
+	echo "RESULT: 0 passed, 1 failed"
+	exit 1
+fi
 if [ -s "$TMP/funcs.sh" ] && grep -q "^$FUNC() {" "$TMP/funcs.sh"; then
-	echo "extracted $FUNC from $WD ($(wc -l < "$TMP/funcs.sh") lines)"
+	echo "extracted $FUNC from $WD ($(wc -l <"$TMP/funcs.sh") lines)"
 else
 	echo "FAIL: could not extract $FUNC from $WD"
 	echo "RESULT: 0 passed, 1 failed"
@@ -45,7 +69,7 @@ fi
 # longer matches prints the rest of the file, and the header check below still
 # passes because the header is in there.  Room for the function to grow, not a
 # nudge to trim it.
-if [ "$(wc -l < "$TMP/funcs.sh")" -gt 200 ]; then
+if [ "$(wc -l <"$TMP/funcs.sh")" -gt 200 ]; then
 	echo "FAIL: extraction ran past the function: the start anchor moved, or the function outgrew the bound"
 	echo "RESULT: 0 passed, 1 failed"
 	exit 1
@@ -60,8 +84,8 @@ NFT_INSERT_RC=0
 NFT_INSERT_ERR=""
 RULES_FILE="$TMP/rules.txt"
 ARGV_FILE="$TMP/argv.txt"
-: > "$RULES_FILE"
-: > "$ARGV_FILE"
+: >"$RULES_FILE"
+: >"$ARGV_FILE"
 LOGS=""
 
 render_insert() {
@@ -71,7 +95,7 @@ render_insert() {
 	local out="" tok prev="" handle
 	for tok in "$@"; do
 		case "$prev" in
-		oifname|comment) out="$out \"$tok\"" ;;
+		oifname | comment) out="$out \"$tok\"" ;;
 		*)
 			if [ "$tok" = "counter" ]; then
 				out="$out counter packets 0 bytes 0"
@@ -82,12 +106,12 @@ render_insert() {
 		esac
 		prev="$tok"
 	done
-	handle=$(( $(sed -n 's/.*# handle \([0-9]*\)$/\1/p' "$RULES_FILE" 2>/dev/null | sort -n | tail -1 || echo 9) + 1 ))
+	handle=$(($(sed -n 's/.*# handle \([0-9]*\)$/\1/p' "$RULES_FILE" 2>/dev/null | sort -n | tail -1 || echo 9) + 1))
 	echo "${out# } # handle $handle"
 }
 
 nft() {
-	printf '%s\n' "$*" >> "$ARGV_FILE"
+	printf '%s\n' "$*" >>"$ARGV_FILE"
 	case "$*" in
 	*"list table inet surflare"*)
 		[ "$NFT_TABLE" -eq 1 ] || return 1
@@ -113,8 +137,8 @@ nft() {
 		# that trusts an older listing can be caught.
 		if [ -n "${NFT_SWAP_AFTER:-}" ] && [ -f "$RULES_FILE.gen2" ]; then
 			seen=$(cat "$RULES_FILE.lists" 2>/dev/null || echo 0)
-			seen=$(( seen + 1 ))
-			echo "$seen" > "$RULES_FILE.lists"
+			seen=$((seen + 1))
+			echo "$seen" >"$RULES_FILE.lists"
 			if [ "$seen" -gt "$NFT_SWAP_AFTER" ]; then
 				printf '\tchain output { # handle 1\n'
 				cat "$RULES_FILE.gen2"
@@ -134,15 +158,15 @@ nft() {
 			return "$NFT_INSERT_RC"
 		fi
 		# nft's insert without a position prepends; handles keep growing.
-		render_insert "$@" > "$RULES_FILE.new"
-		cat "$RULES_FILE" >> "$RULES_FILE.new"
+		render_insert "$@" >"$RULES_FILE.new"
+		cat "$RULES_FILE" >>"$RULES_FILE.new"
 		mv "$RULES_FILE.new" "$RULES_FILE"
 		return 0
 		;;
 	*"delete rule"*)
 		h=$(printf '%s' "$*" | sed -n 's/.*handle \([0-9]*\).*/\1/p')
 		if [ -n "$h" ]; then
-			grep -v "# handle $h\$" "$RULES_FILE" > "$RULES_FILE.new" 2>/dev/null || :
+			grep -v "# handle $h\$" "$RULES_FILE" >"$RULES_FILE.new" 2>/dev/null || :
 			mv "$RULES_FILE.new" "$RULES_FILE"
 		fi
 		return 0
@@ -151,17 +175,40 @@ nft() {
 	return 0
 }
 
-log() { LOGS="${LOGS}$*"$'\n'; printf '%s\n' "$*" >> "$TMP/log.txt"; }
+log() {
+	LOGS="${LOGS}$*"$'\n'
+	printf '%s\n' "$*" >>"$TMP/log.txt"
+}
 
 # Keep the guard's state file inside the sandbox: it writes to /run in
 # production and the tests run unprivileged.
 _SELF_DIAL_NOTE="$TMP/guard.note"
 
 # shellcheck source=/dev/null
+. "$TMP/dnsfuncs.sh"
 . "$TMP/funcs.sh"
 
-reset_rules() { : > "$RULES_FILE"; : > "$ARGV_FILE"; : > "$TMP/log.txt"; LOGS=""; rm -f "${_SELF_DIAL_NOTE:-}" "${RULES_FILE}.gen2" "${RULES_FILE}.lists"; }
+# The hook's first step is the local-destination DNS bypass, which inserts a
+# second rule.  These cases are about the guard, so the bypass is stubbed out
+# here and exercised for real in its own case at the end of this file and in
+# tests/test_dns_local_bypass.sh.  Leaving it live made eight cases here count
+# two rules and blame the guard for it.
+_ensure_dns_local_bypass() { :; }
+_DNS_LOCAL_NOTE="$TMP/dns_local_bypass.note"
+
+reset_rules() {
+	: >"$RULES_FILE"
+	: >"$ARGV_FILE"
+	: >"$TMP/log.txt"
+	LOGS=""
+	rm -f "${_SELF_DIAL_NOTE:-}" "${RULES_FILE}.gen2" "${RULES_FILE}.lists"
+}
 rule_count() { awk 'END{print NR}' "$RULES_FILE"; }
+# The hook applies a second rule of its own (the local-destination DNS bypass),
+# so this guard's own cases count their rule, not every line.  The bypass has
+# its own suite.
+guard_rule_count() { grep -c "comment \"$_SELF_DIAL_TAG\"" "$RULES_FILE" || true; }
+guard_inserts() { grep 'insert rule' "$ARGV_FILE" | grep -c 'tcp dport 10800' || true; }
 
 # --- case 1: no table (proxy down) -> nothing to do ---------------------
 NFT_TABLE=0
@@ -177,16 +224,16 @@ NFT_TABLE=1
 # --- case 2: repeated calls stay at one rule (the tick calls this) ------
 reset_rules
 $FUNC
-first=$(rule_count)
+first=$(guard_rule_count)
 $FUNC
 $FUNC
-third=$(rule_count)
+third=$(guard_rule_count)
 if [ "$first" -eq 1 ] && [ "$third" -eq 1 ]; then
 	ok "three ticks leave exactly one rule (dedup survives nft's counter rendering)"
 else
 	bad "rule count went $first -> $third across three ticks"
 fi
-inserts=$(grep -c 'insert rule' "$ARGV_FILE")
+inserts=$(guard_inserts)
 if [ "$inserts" -eq 1 ]; then
 	ok "only the first tick inserts"
 else
@@ -213,7 +260,7 @@ fi
 
 # --- case 4: a same-selector rule without our tag does not count --------
 reset_rules
-echo 'oifname "lo" tcp dport 10800 counter packets 0 bytes 0 drop # handle 3' >> "$RULES_FILE"
+echo 'oifname "lo" tcp dport 10800 counter packets 0 bytes 0 drop # handle 3' >>"$RULES_FILE"
 $FUNC
 if [ "$(rule_count)" -eq 2 ]; then
 	ok "a foreign rule on the same selector does not satisfy the dedup"
@@ -273,9 +320,9 @@ NFT_INSERT_ERR=""
 reset_rules
 NFT_INSERT_RC=1
 NFT_INSERT_ERR=""
-( $FUNC )
-( $FUNC )
-( $FUNC )
+($FUNC)
+($FUNC)
+($FUNC)
 n=$(grep -c 'insert failed' "$TMP/log.txt" 2>/dev/null || echo 0)
 if [ "$n" -eq 1 ]; then
 	ok "one report across three subshell calls (state is not per-process)"
@@ -304,7 +351,7 @@ NFT_CHAIN=1
 
 # --- case 7: a tagged rule that no longer drops does not count ----------
 reset_rules
-echo 'oifname "lo" tcp dport 10800 counter packets 0 bytes 0 accept comment "watchdog-tproxy-self-dial" # handle 4' >> "$RULES_FILE"
+echo 'oifname "lo" tcp dport 10800 counter packets 0 bytes 0 accept comment "watchdog-tproxy-self-dial" # handle 4' >>"$RULES_FILE"
 $FUNC
 if [ "$(rule_count)" -eq 1 ] && grep -q ' drop' "$RULES_FILE"; then
 	ok "a tagged rule that no longer drops is replaced by a dropping one"
@@ -314,7 +361,7 @@ fi
 
 # --- case 8: a tagged drop on another port does not count --------------
 reset_rules
-echo 'oifname "lo" tcp dport 1081 counter packets 0 bytes 0 drop comment "watchdog-tproxy-self-dial" # handle 5' >> "$RULES_FILE"
+echo 'oifname "lo" tcp dport 1081 counter packets 0 bytes 0 drop comment "watchdog-tproxy-self-dial" # handle 5' >>"$RULES_FILE"
 $FUNC
 if [ "$(rule_count)" -eq 1 ] && grep -q 'tcp dport 10800' "$RULES_FILE"; then
 	ok "a tagged drop on another port is replaced by the right one"
@@ -346,8 +393,8 @@ NFT_CHAIN=1
 # this drop hands the self-dial back to the tunnel while the guard reports
 # applied.
 reset_rules
-printf '%s\n' 'ip daddr 127.0.0.0/8 accept # handle 30' > "$RULES_FILE"
-echo 'oifname "lo" tcp dport 10800 counter packets 0 bytes 0 drop comment "watchdog-tproxy-self-dial" # handle 20' >> "$RULES_FILE"
+printf '%s\n' 'ip daddr 127.0.0.0/8 accept # handle 30' >"$RULES_FILE"
+echo 'oifname "lo" tcp dport 10800 counter packets 0 bytes 0 drop comment "watchdog-tproxy-self-dial" # handle 20' >>"$RULES_FILE"
 $FUNC
 if head -1 "$RULES_FILE" | grep -q 'watchdog-tproxy-self-dial'; then
 	ok "a demoted rule is re-anchored to the head"
@@ -377,7 +424,8 @@ rm -f "$_SELF_DIAL_NOTE"
 
 # --- case 6e: a symlink at the note path is not followed ----------------
 reset_rules
-victim="$TMP/victim"; echo "original" > "$victim"
+victim="$TMP/victim"
+echo "original" >"$victim"
 ln -sf "$victim" "$_SELF_DIAL_NOTE" 2>/dev/null
 got=$(_SELF_DIAL_NOTE="$_SELF_DIAL_NOTE" bash -c '
 	. "$1/funcs.sh"
@@ -398,8 +446,8 @@ rm -f "$_SELF_DIAL_NOTE"
 # Re-anchoring on every tick would reset the counter that proves the loop is
 # gone, and would open a window with no drop rule at all.
 reset_rules
-echo 'oifname "lo" tcp dport 10800 counter packets 7 bytes 420 drop comment "watchdog-tproxy-self-dial" # handle 20' > "$RULES_FILE"
-: > "$ARGV_FILE"
+echo 'oifname "lo" tcp dport 10800 counter packets 7 bytes 420 drop comment "watchdog-tproxy-self-dial" # handle 20' >"$RULES_FILE"
+: >"$ARGV_FILE"
 $FUNC
 $FUNC
 $FUNC
@@ -419,10 +467,10 @@ fi
 # handle numbers out again, so a handle from an older listing can name someone
 # else's rule by the time the delete runs.
 reset_rules
-echo 'oifname "lo" tcp dport 10800 counter packets 0 bytes 0 drop comment "watchdog-tproxy-self-dial" # handle 2' > "$RULES_FILE"
-echo 'oifname "lo" tcp dport 10800 counter packets 0 bytes 0 drop comment "watchdog-tproxy-self-dial" # handle 3' >> "$RULES_FILE"
-echo 'ip saddr 172.16.9.9 accept # handle 3' > "$RULES_FILE.gen2"
-: > "$ARGV_FILE"
+echo 'oifname "lo" tcp dport 10800 counter packets 0 bytes 0 drop comment "watchdog-tproxy-self-dial" # handle 2' >"$RULES_FILE"
+echo 'oifname "lo" tcp dport 10800 counter packets 0 bytes 0 drop comment "watchdog-tproxy-self-dial" # handle 3' >>"$RULES_FILE"
+echo 'ip saddr 172.16.9.9 accept # handle 3' >"$RULES_FILE.gen2"
+: >"$ARGV_FILE"
 NFT_SWAP_AFTER=1 $FUNC
 if grep -q 'delete rule' "$ARGV_FILE"; then
 	bad "deleted handle 3 after the table was rebuilt under it"
@@ -437,7 +485,7 @@ fi
 
 # --- case 6h: a tagged port range is not our rule -----------------------
 reset_rules
-echo 'oifname "lo" tcp dport 10800-10810 counter packets 0 bytes 0 drop comment "watchdog-tproxy-self-dial" # handle 2' > "$RULES_FILE"
+echo 'oifname "lo" tcp dport 10800-10810 counter packets 0 bytes 0 drop comment "watchdog-tproxy-self-dial" # handle 2' >"$RULES_FILE"
 $FUNC
 if [ "$(rule_count)" -eq 1 ] && grep -q 'tcp dport 10800 ' "$RULES_FILE"; then
 	ok "a tagged port range is replaced by the exact rule"
@@ -447,7 +495,7 @@ fi
 
 # --- case 6i: no whole-table probe on the steady path -------------------
 reset_rules
-: > "$ARGV_FILE"
+: >"$ARGV_FILE"
 $FUNC
 if grep -q 'list table' "$ARGV_FILE"; then
 	bad "a whole-table listing is back on the steady path"
@@ -457,8 +505,8 @@ fi
 
 # --- case 9: lifecycle coverage, asserted as a property -----------------
 icmp=$(grep -c '^[[:space:]]*_patch_surflare_icmp_lan$' "$WD")
-paired=$(grep -A1 '^[[:space:]]*_patch_surflare_icmp_lan$' "$WD" \
-	| grep -c "^[[:space:]]*$FUNC$")
+paired=$(grep -A1 '^[[:space:]]*_patch_surflare_icmp_lan$' "$WD" |
+	grep -c "^[[:space:]]*$FUNC$")
 if [ "$paired" -eq "$icmp" ] && [ "$icmp" -gt 0 ]; then
 	ok "paired with every ICMP-patch site ($paired/$icmp)"
 else
@@ -470,8 +518,8 @@ fi
 # keeps pinning it precisely because probes fail.  The grep is anchored so a
 # commented-out call cannot satisfy it.
 for fn in connect_vpn _start_surflare_proxy probe_best_transit; do
-	if awk -v f="$fn" '$0 ~ "^" f "\\(\\)" {inb=1} inb {print} inb && /^}$/ {exit}' "$WD" \
-		| grep -q "^[[:space:]]*$FUNC$"; then
+	if awk -v f="$fn" '$0 ~ "^" f "\\(\\)" {inb=1} inb {print} inb && /^}$/ {exit}' "$WD" |
+		grep -q "^[[:space:]]*$FUNC$"; then
 		ok "$fn re-applies the guard after rebuilding the table"
 	else
 		bad "$fn rebuilds the table with no guard"
@@ -490,12 +538,32 @@ else
 fi
 # The main loop calls it before any health gate, so a rebuild the watchdog
 # did not drive is still covered while the verdict is failing.
-if awk '/^while true; do$/{f=1;next} f&&/^[[:space:]]*[^[:space:]#]/{print;exit}' "$WD" \
-	| grep -q "^[[:space:]]*$FUNC$"; then
+if awk '/^while true; do$/{f=1;next} f&&/^[[:space:]]*[^[:space:]#]/{print;exit}' "$WD" |
+	grep -q "^[[:space:]]*$FUNC$"; then
 	ok "main loop applies the guard unconditionally, above the health gate"
 else
 	bad "guard sits behind the health gate in the main loop"
 fi
 
+# --- the hook also applies the DNS bypass, for real ---------------------
+# Re-source the production bypass and let the hook run with it live: after a
+# rebuilt chain, the bypass must be present and ahead of the DNS rules.  Without
+# this the harness would never notice a hook that stopped calling it.
+# shellcheck source=/dev/null
+. "$TMP/dnsfuncs.sh"
+reset_rules
+printf '%s\n' 'meta nfproto ipv4 udp dport 53 meta mark set 0x00000002 accept' \
+	'tcp dport 53 meta mark set 0x00000001 accept' >"$RULES_FILE"
+$FUNC
+bypass_line=$(grep -n "comment \"$_DNS_LOCAL_TAG\"" "$RULES_FILE" | head -1 | cut -d: -f1)
+dns_line=$(grep -n 'dport 53' "$RULES_FILE" | head -1 | cut -d: -f1)
+if [ -n "$bypass_line" ] && [ -n "$dns_line" ] && [ "$bypass_line" -lt "$dns_line" ]; then
+	ok "the hook applies the local-destination DNS bypass ahead of the DNS rules"
+else
+	bad "the hook did not apply the DNS bypass [bypass=${bypass_line:-none} dns=${dns_line:-none}]"
+fi
+
 echo "RESULT: $PASS passed, $FAIL failed"
-[ "$FAIL" -eq 0 ]
+# Pinned, and last so it decides the exit status: a case that disappears without a
+# red is coverage lost quietly.
+[ "$FAIL" -eq 0 ] && [ "$PASS" -eq 35 ]

@@ -1,0 +1,2 @@
+	printf '%s\n' "$now" | grep -F "comment \"$tag\"" \
+		| grep -q "# handle $h\$" || return 0

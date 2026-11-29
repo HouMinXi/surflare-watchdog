@@ -1,0 +1,1 @@
+	rule=$(printf '%s\n' "$1" | sed -e 's/comment "[^"]*"//')

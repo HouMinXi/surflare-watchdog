@@ -1,0 +1,2 @@
+			_dns_local_report "chain-unreadable-after-delete" \
+				"the chain could not be read after removing a stale copy, so its state is unknown"

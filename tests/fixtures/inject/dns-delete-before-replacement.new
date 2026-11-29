@@ -1,0 +1,4 @@
+	for copy_handle in $stale_handles; do
+		_self_dial_delete_tagged "$copy_handle" "$_DNS_LOCAL_TAG" quiet
+	done
+	if [ -z "$replacement_handle" ]; then

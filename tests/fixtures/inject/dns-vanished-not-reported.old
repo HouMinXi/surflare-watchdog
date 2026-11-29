@@ -1,0 +1,1 @@
+if [ "$first_idx" -eq 0 ]; then

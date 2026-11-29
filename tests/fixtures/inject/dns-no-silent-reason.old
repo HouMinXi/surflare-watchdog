@@ -1,0 +1,2 @@
+			[ -n "$reason" ] || reason="(nft failed with no output)"
+			_dns_local_report "insert-failed-head" \

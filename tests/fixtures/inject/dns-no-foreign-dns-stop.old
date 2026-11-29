@@ -1,0 +1,2 @@
+		if [ "$guard_idx" -gt 0 ] && [ "$first_idx" -eq "$((guard_idx + 1))" ] &&
+			[ "$dns_idx" -gt 0 ] && [ "$dns_idx" -lt "$guard_idx" ]; then

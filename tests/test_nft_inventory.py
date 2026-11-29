@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -17,6 +18,25 @@ GATE = importlib.util.spec_from_file_location(
 gate = importlib.util.module_from_spec(GATE)
 GATE.loader.exec_module(gate)
 CHECKER = ROOT / 'scripts/check_nft_locked_writes.py'
+
+
+def shfmt_path():
+    """Absolute shfmt for the child processes.
+
+    The gate calls shfmt, and these tests run with a deliberately small PATH so the
+    gate cannot lean on ambient tools. A host that installs shfmt outside that PATH
+    (~/.local/bin here) would otherwise fail with "inventory unavailable", which says
+    nothing about the gate. Resolve it once, prefer an explicit SHFMT, and name what
+    is missing when there is none.
+    """
+    wanted = os.environ.get('SHFMT') or 'shfmt'
+    found = shutil.which(wanted) or shutil.which(wanted, path='/usr/local/bin:/usr/bin:/bin')
+    if found:
+        return found
+    for cand in sorted(Path.home().glob('.local/opt/shfmt-*/bin/shfmt'), reverse=True):
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    raise unittest.SkipTest('no shfmt on this host; install shfmt to run the gate tests')
 SPEC = importlib.util.spec_from_file_location('nft_inventory', CHECKER)
 assert SPEC and SPEC.loader
 MODULE = importlib.util.module_from_spec(SPEC)
@@ -250,22 +270,22 @@ class InventoryTest(unittest.TestCase):
             [str(ROOT / 'scripts' / 'check-nft-locked-writes.sh')],
             cwd=ROOT, capture_output=True, text=True,
             env={'PATH': '/usr/local/bin:/usr/bin:/bin',
-                 'SHFMT': os.environ.get('SHFMT', 'shfmt'),
+                 'SHFMT': shfmt_path(),
                  'PYTHONDONTWRITEBYTECODE': '1'}, check=False)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn('OK: 112 exact nft write sites', result.stdout)
+        self.assertIn('OK: 113 exact nft write sites', result.stdout)
         self.assertIn('OK: 22 exact nft write sites', result.stdout)
 
     def test_single_source_mode_selects_its_own_manifest(self):
         env = {'PATH': '/usr/local/bin:/usr/bin:/bin',
-               'SHFMT': os.environ.get('SHFMT', 'shfmt'),
+               'SHFMT': shfmt_path(),
                'PYTHONDONTWRITEBYTECODE': '1'}
         script = str(ROOT / 'scripts' / 'check-nft-locked-writes.sh')
         daemon = subprocess.run([script, 'surflare_watchdog.sh'], cwd=ROOT,
                                 capture_output=True, text=True, env=env,
                                 check=False)
         self.assertEqual(daemon.returncode, 0, daemon.stdout + daemon.stderr)
-        self.assertIn('OK: 112 exact', daemon.stdout)
+        self.assertIn('OK: 113 exact', daemon.stdout)
         cli = subprocess.run([script, 'router/zoro-exit'], cwd=ROOT,
                              capture_output=True, text=True, env=env,
                              check=False)
@@ -297,9 +317,9 @@ class InventoryTest(unittest.TestCase):
             (ROOT / 'scripts' / 'nft-write-sites.json').read_text())
         wrapped = [x for x in manifest if x['wrapped']]
         plain = [x for x in manifest if not x['wrapped']]
-        self.assertEqual(len(manifest), 112)
-        self.assertEqual(len(wrapped), 5)
-        self.assertEqual(len(plain), 107)
+        self.assertEqual(len(manifest), 113)
+        self.assertEqual(len(wrapped), 7)
+        self.assertEqual(len(plain), 106)
         kinds = {'table/chain/set': 0, 'rule': 0, 'element': 0, 'other': 0}
         for site in plain:
             command = site['command']
@@ -312,24 +332,24 @@ class InventoryTest(unittest.TestCase):
             else:
                 kinds['other'] += 1
         self.assertEqual(kinds['table/chain/set'], 38)
-        self.assertEqual(kinds['rule'], 31)
-        self.assertEqual(kinds['element'], 17)
-        self.assertEqual(kinds['other'], 21)
+        self.assertEqual(kinds['rule'], 34)
+        self.assertEqual(kinds['element'], 15)
+        self.assertEqual(kinds['other'], 19)
         batches = [x for x in plain if re.search(r'(^|\s)-f(\s|$)', ' ' + x['command'])]
         wrappers = [x for x in plain if x in plain and x['command'].startswith(('nft ${@}', 'timeout'))]
-        self.assertEqual(len(batches), 18)
+        self.assertEqual(len(batches), 16)
         self.assertEqual(len(wrappers), 3)
         readme = ' '.join((ROOT / 'README.md').read_text().replace('`', '').split())
         # Anchored, because a bare substring lets a leading digit rewrite a
         # pinned count ("138 table/chain/set writes" contains "38 ...").
-        for phrase in ('38 table/chain/set writes', '31 rule writes',
-                       '17 element updates', '18 nft -f batch loads',
+        for phrase in ('38 table/chain/set writes', '34 rule writes',
+                       '15 element updates', '16 nft -f batch loads',
                        '3 wrapper calls'):
             self.assertRegex(readme, r'(?<![0-9])' + re.escape(phrase))
         # The wrapped/plain half of the same sentence is pinned too.
-        self.assertRegex(readme, r'(?<![0-9])112 enrolled sites')
-        self.assertRegex(readme, r'(?<![0-9])five\s+are\s+wrapped')
-        self.assertRegex(readme, r'(?<![0-9])107 break down')
+        self.assertRegex(readme, r'(?<![0-9])113 enrolled sites')
+        self.assertRegex(readme, r'(?<![0-9])seven\s+are\s+wrapped')
+        self.assertRegex(readme, r'(?<![0-9])106 break down')
         # Claims added for the defensive paths must be pinned too.
         self.assertIn('Five kinds of daemon write', readme)
         self.assertIn('_DNS_CLEANUP_MAX_DEFERRALS (default 3)', readme)
@@ -394,4 +414,7 @@ class InventoryTest(unittest.TestCase):
 
 
 if __name__ == '__main__':
-    unittest.main()
+    program = unittest.main(exit=False)
+    if program.result.testsRun != 32:
+        raise SystemExit('Expected 32 inventory cases, ran %d' % program.result.testsRun)
+    raise SystemExit(0 if program.result.wasSuccessful() else 1)

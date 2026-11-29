@@ -1,0 +1,332 @@
+# Static gates and the offline test suite.
+#
+# The suite runs as the unprivileged runner user, the same way it runs on a
+# workstation. What a green run proves is narrower than "everything passed" and
+# worth saying plainly: no test failed hard, no test exited 2 without printing
+# `SKIP:`, the working tree was unchanged, and at least one test really ran.
+# Which tests skip depends on what the kernel and the image can support, so the
+# skip count is printed for the record instead of being assumed to be two.
+#
+# shfmt and shellcheck are pinned to the versions the local gates were written
+# against and verified by checksum: the formatting baseline stores per-file line
+# counts, so a different shfmt would move those numbers, and shellcheck's warning
+# set grows between releases. The suite job also installs the tools its tests need,
+# because a thin image does not merely skip them: most are probed for and skip, but
+# `busybox` is called unguarded, so its absence fails the suite instead.
+#
+# A run cancelled by a newer push on the same branch leaves no green record for the
+# older commit. That is what cancel-in-progress means, not a gate failure.
+#
+# There is no `paths` filter on purpose: a filtered run never reports a result, so a
+# documentation-only push would leave a required check pending if branch protection
+# is ever enabled here. For the same reason, if protection is enabled, both job names
+# ("static gates" and "offline suite") have to be required: the suite is skipped when
+# the gates fail, and a skipped job counts as satisfied, not as a failure.
+name: ci
+
+on:
+  push:
+    branches:
+      - master
+      - 'fix/**'
+      - 'feat/**'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Grouped by branch, not by ref: a push to a branch and the pull request opened from
+# it are the same work. Keying on `github.ref` gives them different groups
+# (`refs/heads/...` versus `refs/pull/N/merge`), so both ran to completion. A pull
+# request from a fork keeps its own group: a fork's `master` is not this `master`,
+# and matching names used to let one cancel the other.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ (github.event.pull_request.head.repo.full_name == github.repository && github.head_ref) || github.ref_name }}
+  cancel-in-progress: true
+
+env:
+  SHFMT: /usr/local/bin/shfmt
+  SHFMT_VERSION: v3.13.1
+  SHFMT_SHA256: fb096c5d1ac6beabbdbaa2874d025badb03ee07929f0c9ff67563ce8c75398b1
+  SHELLCHECK: /usr/local/bin/shellcheck
+  SHELLCHECK_VERSION: v0.11.0
+  SHELLCHECK_SHA256: 8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198
+  BUSYBOX_VERSION: 1.37.0-r30
+  BUSYBOX_APK_SHA256: bb30365b954f531938a33de18173342185844828863121d7e821115d2f7f29c9
+  BUSYBOX_SHA256: 82bbbabec12a985ae58810cfe975c3399264dc888aa592d8e460732bdd30a8dd
+
+jobs:
+  gates:
+    name: static gates
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: install shfmt and shellcheck
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          curl -fsSL --proto '=https' --tlsv1.2 --max-time 60 --retry 3 -o /tmp/shfmt \
+            "https://github.com/mvdan/sh/releases/download/${SHFMT_VERSION}/shfmt_${SHFMT_VERSION}_linux_amd64"
+          echo "${SHFMT_SHA256}  /tmp/shfmt" | sha256sum -c -
+          sudo install -m 0755 /tmp/shfmt "$SHFMT"
+
+          curl -fsSL --proto '=https' --tlsv1.2 --max-time 60 --retry 3 -o /tmp/shellcheck.tar.xz \
+            "https://github.com/koalaman/shellcheck/releases/download/${SHELLCHECK_VERSION}/shellcheck-${SHELLCHECK_VERSION}.linux.x86_64.tar.xz"
+          echo "${SHELLCHECK_SHA256}  /tmp/shellcheck.tar.xz" | sha256sum -c -
+          tar -xJf /tmp/shellcheck.tar.xz -C /tmp
+          sudo install -m 0755 "/tmp/shellcheck-${SHELLCHECK_VERSION}/shellcheck" "$SHELLCHECK"
+
+      # `check-shfmt.sh` takes shfmt from `$SHFMT` and runs it by that path (falling
+      # back to the name on PATH when the variable is unset); `shellcheck-gate.sh`
+      # calls shellcheck by name, and the image ships its own. Both the variable and
+      # the name therefore have to resolve to the binaries just installed.
+      - name: the gates will run the pinned tools
+        run: |
+          set -euo pipefail
+          echo "shfmt: $(shfmt --version) from $(command -v shfmt)"
+          echo "shellcheck: $(shellcheck --version | sed -n 's/^version: //p') from $(command -v shellcheck)"
+          test "$(command -v shfmt)" = "$SHFMT"
+          test "$(shfmt --version)" = "$SHFMT_VERSION"
+          test "$(shellcheck --version | sed -n 's/^version: //p')" = "${SHELLCHECK_VERSION#v}"
+
+      - name: formatting gate
+        run: sh scripts/check-shfmt.sh
+
+      - name: shell lint gate
+        run: sh scripts/shellcheck-gate.sh
+
+      - name: nft locked-write inventory
+        run: bash scripts/check-nft-locked-writes.sh
+
+  suite:
+    name: offline suite
+    runs-on: ubuntu-24.04
+    needs: gates
+    timeout-minutes: 90
+    steps:
+      - name: checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      # The suite runs the formatting gate as one of its own tests, so shfmt has to
+      # be on PATH here too. python3, unshare (util-linux), timeout and flock are
+      # already on the image. Of the packages installed below, most are probed for
+      # and skipped when absent; busybox is not, because one test calls
+      # `busybox ash -n` without a guard, so its absence is a hard failure.
+      # shellcheck is installed as well, because one test runs it when it is present
+      # and it should be the version the gates were written against.
+      - name: install shfmt and the tools the tests need
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          curl -fsSL --proto '=https' --tlsv1.2 --max-time 60 --retry 3 -o /tmp/shfmt \
+            "https://github.com/mvdan/sh/releases/download/${SHFMT_VERSION}/shfmt_${SHFMT_VERSION}_linux_amd64"
+          echo "${SHFMT_SHA256}  /tmp/shfmt" | sha256sum -c -
+          sudo install -m 0755 /tmp/shfmt "$SHFMT"
+          "$SHFMT" --version
+
+          curl -fsSL --proto '=https' --tlsv1.2 --max-time 60 --retry 3 -o /tmp/shellcheck.tar.xz \
+            "https://github.com/koalaman/shellcheck/releases/download/${SHELLCHECK_VERSION}/shellcheck-${SHELLCHECK_VERSION}.linux.x86_64.tar.xz"
+          echo "${SHELLCHECK_SHA256}  /tmp/shellcheck.tar.xz" | sha256sum -c -
+          tar -xJf /tmp/shellcheck.tar.xz -C /tmp
+          sudo install -m 0755 "/tmp/shellcheck-${SHELLCHECK_VERSION}/shellcheck" "$SHELLCHECK"
+
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            nftables conntrack bubblewrap ethtool gawk
+
+          # Ubuntu points /usr/bin/awk at /etc/alternatives/awk, and the tests that run
+          # the shipped scripts inside a namespace with an empty /etc (bwrap --tmpfs
+          # /etc, which is how one of them emulates the router) then find that link
+          # dangling, so every `awk` call inside them fails. A relative link to the
+          # binary, which is what a workstation has, keeps working. The capability step
+          # below runs awk inside an empty /etc, the same way the test does, so this is
+          # caught there if the link is ever reverted to the alternatives form.
+          #
+          # gawk rather than mawk because the workstation that runs this suite green has
+          # gawk, and the shipped awk code has to behave the same on both; the router
+          # itself runs BusyBox awk, which is checked separately rather than assumed.
+          sudo ln -sfn gawk /usr/bin/awk
+          echo "awk resolves to $(readlink -f "$(command -v awk)")"
+          awk -W version 2>&1 | head -2 || awk --version 2>&1 | head -2 || true
+          echo "nft is $(nft --version 2>&1 | head -1)"
+
+          # The suite calls several tools by absolute path, and a missing one surfaces as
+          # a bare "No such file or directory" from inside a captured command, which
+          # reads as an assertion with no message. Link only what is actually missing: on
+          # this image /usr/bin/ip and /usr/bin/ss already work, and /usr/sbin/ip points
+          # back at /usr/bin/ip, so linking unconditionally creates a loop that breaks a
+          # tool the image had.
+          for _t in nft ip ss; do
+            if [ ! -x "/usr/bin/$_t" ] && [ -x "/usr/sbin/$_t" ]; then
+              sudo ln -sfn "../sbin/$_t" "/usr/bin/$_t"
+            fi
+          done
+          for _t in nft ip ss; do
+            test -x "/usr/bin/$_t" || { echo "/usr/bin/$_t is not runnable" >&2; exit 1; }
+          done
+
+          # sshd will not start without its privilege separation directory, and a hosted
+          # runner does not run sshd, so nothing has created it. One test starts a real
+          # sshd inside a user namespace; without the directory the daemon exits with
+          # "Missing privilege separation directory: /run/sshd" and the test reads that as
+          # a refusal to serve.
+          #
+          # Owning it by the runner user, rather than by root, is what makes it work: in a
+          # user namespace uid 0 maps to that user, so inside the namespace the directory
+          # appears owned by root, which is what sshd insists on. Created by real root it
+          # appears owned by nobody and sshd refuses with "/run/sshd must be owned by root
+          # and not group or world-writable". A workstation that has enabled sshd has this
+          # directory already, which is why the test passes there.
+          sudo install -d -m 0755 -o "$(id -u)" -g "$(id -g)" /run/sshd
+          ls -ld /run/sshd
+
+          # The shipped killswitch template matches `meta skuid chrony udp dport 123` and
+          # the watchdog rewrites that name to the live NTP user, keeping `chrony` when
+          # the account exists and falling back to root when it does not. The legacy
+          # ruleset one test replays uses the unsubstituted text, so nft needs the name
+          # to resolve; on any machine with chrony installed it does.
+          getent passwd chrony >/dev/null || sudo useradd --system --no-create-home --shell /usr/sbin/nologin chrony
+
+          # Ubuntu's busybox build omits `flock`, and on the router `/usr/bin/flock` is a
+          # busybox applet symlink: `/bin/busybox` is BusyBox 1.36.1 there and
+          # `busybox flock --help` works, which is the binary behind the watchdog's
+          # `flock -n 9`. The Suite is installed from Alpine, whose applet set is closer
+          # to the router's, in two places: ahead on PATH for the tests that call
+          # `busybox` by name (`ash`, `awk`, `flock`, `kill`), and at /usr/bin/busybox
+          # because several tests invoke that absolute path. busybox-static is not
+          # installed from apt, so that path is not managed by any package here.
+          curl -fsSL --proto '=https' --tlsv1.2 --max-time 60 --retry 3 -o /tmp/busybox.apk \
+            "https://dl-cdn.alpinelinux.org/alpine/v3.23/main/x86_64/busybox-static-${BUSYBOX_VERSION}.apk"
+          echo "${BUSYBOX_APK_SHA256}  /tmp/busybox.apk" | sha256sum -c -
+          tar --warning=no-unknown-keyword -xzf /tmp/busybox.apk -C /tmp bin/busybox.static
+          echo "${BUSYBOX_SHA256}  /tmp/bin/busybox.static" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin"
+          install -m 0755 /tmp/bin/busybox.static "$RUNNER_TEMP/bin/busybox"
+          sudo install -m 0755 /tmp/bin/busybox.static /usr/bin/busybox
+          "$RUNNER_TEMP/bin/busybox" --list | grep -x flock > /dev/null
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          echo "BUSYBOX=$RUNNER_TEMP/bin/busybox" >> "$GITHUB_ENV"
+
+      # The netns tests run `unshare -Urn` and `bwrap --unshare-net` as the unprivileged
+      # user on purpose, and Ubuntu 24.04 restricts unprivileged user namespaces through
+      # AppArmor. Without this they fail on "write /proc/self/uid_map: Operation not
+      # permitted", a mount-propagation change, bwrap's loopback setup, or a `lo` that
+      # never comes up, all of which read like product bugs in the log. The commands at
+      # the end exercise each of those, so a sysctl that did not take effect fails here
+      # instead of inside the suite. Disabling the restriction is acceptable only
+      # because this is a short-lived hosted runner with no secrets and a read-only
+      # token; it would not be acceptable on a self-hosted runner, and that is why this
+      # workflow must never move to one. `max_user_namespaces` is only raised when it is
+      # zero, because writing a number would otherwise lower a larger default.
+      - name: allow unprivileged user namespaces
+        run: |
+          set -euo pipefail
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          if [ "$(cat /proc/sys/user/max_user_namespaces)" = 0 ]; then
+            sudo sysctl -w user.max_user_namespaces=62944
+          fi
+          cat /proc/sys/user/max_user_namespaces
+          echo "check: uid_map"
+          unshare -Ur true
+          echo "check: mount propagation"
+          unshare -Ur --propagation private true
+          echo "check: bwrap loopback"
+          bwrap --unshare-net --dev-bind / / -- /bin/true
+          echo "check: lo comes up inside a netns"
+          # `grep -q` would close the pipe under pipefail and fail on the writer's
+          # SIGPIPE, which reads as a missing capability; read the whole stream instead.
+          unshare -Urn sh -c 'ip link set lo up && ip -o link show lo | grep "state UNKNOWN\|state UP\|<LOOPBACK,UP" > /dev/null'
+          echo "check: awk survives an empty /etc"
+          # The suite's own bwrap tests run awk with /etc masked; if the awk link is
+          # reverted to the alternatives form this fails here instead of forty
+          # assertions deep inside a test.
+          bwrap --dev-bind / / --tmpfs /etc /usr/bin/awk 'BEGIN{print "awk inside an empty /etc: " 1+1}'
+
+      # 45 minutes of step budget inside a 90-minute job: the runner bounds each test
+      # at 360 s, so a few hanging tests can consume the step, and a job killed at its
+      # own timeout reports as cancelled with no output rather than as a failure.
+      #
+      # Python bytecode written by the labs does not count as a tree change: the
+      # runner compares `git status --porcelain`, and `__pycache__/` is ignored.
+      - name: run the offline suite
+        timeout-minutes: 45
+        run: |
+          set -uo pipefail
+          sh scripts/run-tests.sh 2>&1 | tee "$RUNNER_TEMP/suite.log"
+
+      # The suite prints only the last twelve lines of a failing test, and it deletes
+      # its per-test logs when it exits, so a failure in CI otherwise arrives without
+      # the assertion that failed. Re-running the failing tests here, bounded, puts the
+      # evidence in the job log.
+      - name: show what failed
+        if: always()
+        timeout-minutes: 15
+        run: |
+          set -uo pipefail
+          log="$RUNNER_TEMP/suite.log"
+          test -s "$log" || exit 0
+          # The suite pads the name and may append a reason after rc=N, and the line can
+          # arrive indented; a strict pattern silently found nothing and this step then
+          # reported success without showing anything.
+          failed=$(sed -n 's/^[[:space:]]*\([A-Za-z0-9_.-]*\.sh\)[[:space:]]\+rc=[0-9][0-9]*.*$/\1/p' "$log" | sort -u | head -3)
+          echo "failing tests found: ${failed:-none}"
+          tail -n 40 "$log"
+          test -n "$failed" || exit 0
+          for t in $failed; do
+            echo "::group::rerun $t"
+            timeout -k 5s 240s sh "tests/$t" 2>&1 | tail -n 80 || true
+            echo "::endgroup::"
+          done
+
+      # The runner's exit code ignores skips, so an image too thin to execute
+      # anything would still be green. This reads the accounting line, prints it, and
+      # refuses only the case where nothing ran at all.
+      - name: what the run actually proved
+        if: always()
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/suite.log"
+          test -s "$log" || { echo "the suite produced no output at all" >&2; exit 1; }
+          line=$(sed -n 's/^RESULT: //p' "$log" | tail -1)
+          test -n "$line" || { echo "the suite did not report a RESULT line" >&2; exit 1; }
+          echo "RESULT: $line"
+          skipped=${line##*skipped=}
+          skipped=${skipped%% *}
+          # Count the tests the same way the runner discovers them, so that a change
+          # to one discovery does not silently make this check lenient.
+          set -- tests/test_*.sh
+          test -e "$1" || { echo "no shell tests matched tests/test_*.sh" >&2; exit 1; }
+          total=$#
+          echo "discovered $total shell tests, skipped $skipped, ran $((total - skipped))"
+          case "$line" in
+            *hard_fails=0*) ;;
+            *) echo "the suite reported hard failures" >&2; exit 1 ;;
+          esac
+          case "$line" in
+            *broken=0*) ;;
+            *) echo "a test exited 2 without saying SKIP:" >&2; exit 1 ;;
+          esac
+          if [ "$skipped" -ge "$total" ]; then
+            echo "every test was skipped, so this run proves nothing" >&2
+            exit 1
+          fi
+          # A floor as well as a ceiling: the runner is supposed to be able to run the
+          # suite, and a run where a ninth of it skips is not that. The bound is the
+          # span between the two measured runs of this workflow: 84 tests ran while six
+          # failed for missing capabilities, and a machine that can run the suite
+          # reaches 96. On failure the skip lines are repeated so the reason is visible
+          # without reading the whole log.
+          ran=$((total - skipped))
+          if [ "$ran" -lt 90 ]; then
+            echo "only $ran of $total tests ran; the runner is missing capabilities this suite needs" >&2
+            sed -n 's/^\([A-Za-z0-9_.-]*\.sh\) *SKIP$/\1/p' "$log" | sed 's/^/  skipped: /' >&2
+            exit 1
+          fi

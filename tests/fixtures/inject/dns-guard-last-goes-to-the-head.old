@@ -1,0 +1,2 @@
+		elif [ "$guard_idx" -gt 0 ]; then
+			# The guard is the chain's last rule
