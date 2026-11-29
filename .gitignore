@@ -9,7 +9,17 @@ cn_ipv4.txt
 cn_ipv6.txt
 
 # Local-only files (not for version control)
-docs/
+# Ignore docs/ by default so local planning, architectural decision, and handoff
+# notes stay private; allowlist only the public guides and vector architecture diagrams.
+docs/*
+!docs/architecture.svg
+!docs/architecture/
+docs/architecture/*
+!docs/architecture/README.md
+!docs/architecture/surflare-arch-*.svg
+!docs/zoro-and-sessionless.md
+!docs/observability-and-recovery.md
+!docs/operations-and-deployment.md
 CLAUDE.md
 *.plan
 .claude/
