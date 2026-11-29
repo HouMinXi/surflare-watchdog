@@ -1313,13 +1313,25 @@ echo \"APPLY_OK:\$REL\"
 	# otherwise the script reads a file that was never written (and, under `set -e`,
 	# dies at `cat` before it can say so), or a copy that failed leaves an old script
 	# on the box and the next run executes the previous version while reporting success.
-	: >"${_work}/apply.out"
+	# A bare truncation would abort the whole script under `set -e` if the work
+	# directory became unwritable (ENOSPC, read-only remount), which is the silent
+	# death the comment above is about; classify it instead.
+	# `:` is a special builtin: a redirection failure on it makes a POSIX shell exit
+	# outright, so `if !` cannot classify it under dash. printf is a regular builtin and
+	# truncates the same way, and the stderr suppressor comes first so a failed open
+	# prints nothing.
+	if ! printf '' 2>/dev/null >"${_work}/apply.out"; then
+		echo "APPLY_PUSH_FAILED:${_release_id}" >&2
+		echo "the install script could not be prepared: ${_work}/apply.out is not writable" >&2
+		echo "NOTHING RAN: nothing was sent to ${N100}, so the box is untouched (bundle=${_release_id}, backup=${_remote_backup_dir})" >&2
+		exit 4
+	fi
 	rm -f "${_work}/remote-install.sh"
 	if ! printf '%s\n' "$_install_cmd" >"${_work}/remote-install.sh"; then
 		echo "APPLY_PUSH_FAILED:${_release_id}" >"${_work}/apply.out"
 		echo "the install script could not be written locally" >>"${_work}/apply.out"
 		_apply_rc=4
-	elif ! "$SCP_CMD" -q "${_work}/remote-install.sh" "${N100}:${_remote_stage_dir}/remote-install.sh" </dev/null 2>>"${_work}/apply.out"; then
+	elif ! "$SCP_CMD" "${_work}/remote-install.sh" "${N100}:${_remote_stage_dir}/remote-install.sh" </dev/null 2>>"${_work}/apply.out"; then
 		# Append: the scp below writes its stderr here, and truncating would throw away
 		# the only copy of why the copy failed (auth, routing, no sftp-server).
 		echo "APPLY_PUSH_FAILED:${_release_id}" >>"${_work}/apply.out"
